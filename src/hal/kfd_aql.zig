@@ -20,6 +20,63 @@ fn buildDispatchHeader(opts: hal.DispatchOpts, acq: hal.FenceScope, rel: hal.Fen
     return header;
 }
 
+const KfdMemBankInfo = struct {
+    heap_type: ?u32 = null,
+    size_bytes: u64 = 0,
+    used_bytes: ?u64 = null,
+};
+
+const KfdVramSummary = struct {
+    total_bytes: u64 = 0,
+    free_bytes: u64 = 0,
+};
+
+fn parseKfdPropU64(props: []const u8, key: []const u8) ?u64 {
+    var it = std.mem.tokenizeAny(u8, props, "\n");
+    while (it.next()) |line| {
+        var cols = std.mem.tokenizeAny(u8, line, " \t");
+        const k = cols.next() orelse continue;
+        if (std.mem.eql(u8, k, key)) {
+            const v = cols.next() orelse return null;
+            return std.fmt.parseInt(u64, v, 10) catch null;
+        }
+    }
+    return null;
+}
+
+fn sumKfdVramBanks(banks: []const KfdMemBankInfo) KfdVramSummary {
+    // KFD heap_type: 1 = FB_PUBLIC (PCIe/BAR aperture), 2 = FB_PRIVATE (unmapped HBM2).
+    // Non-ReBAR Linux Vega exposes 256 MiB in bank 0 (FB_PUBLIC) and the rest in bank 1 (FB_PRIVATE).
+    var fb_total: u64 = 0;
+    var fb_used: u64 = 0;
+    var fb_count: usize = 0;
+    var all_have_used = true;
+    for (banks) |b| {
+        const ht = b.heap_type orelse continue;
+        if (ht != 1 and ht != 2) continue;
+        fb_total += b.size_bytes;
+        fb_count += 1;
+        if (b.used_bytes) |u| {
+            fb_used += u;
+        } else {
+            all_have_used = false;
+        }
+    }
+    if (fb_count > 0) {
+        return .{
+            .total_bytes = fb_total,
+            .free_bytes = if (all_have_used) (fb_total -| fb_used) else 0,
+        };
+    }
+    if (banks.len > 0 and banks[0].size_bytes > 0) {
+        return .{
+            .total_bytes = banks[0].size_bytes,
+            .free_bytes = if (banks[0].used_bytes) |u| (banks[0].size_bytes -| u) else 0,
+        };
+    }
+    return .{};
+}
+
 var host_fence_word: u32 = 0;
 
 inline fn hostFence() void {
@@ -476,6 +533,7 @@ const KfdAqlLinux = struct {
         ctl_stack_size: u32,
         location_id: u32,
         vram_bytes: u64 = 0,
+        vram_free_bytes: u64 = 0,
     };
 
     fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
@@ -508,11 +566,28 @@ const KfdAqlLinux = struct {
             const cwsr = parsePropU32(props, "cwsr_size") orelse DEFAULT_CWSR_SIZE;
             const ctl = parsePropU32(props, "ctl_stack_size") orelse DEFAULT_CTL_STACK_SIZE;
             const loc = parsePropU32(props, "location_id") orelse 0;
-            const mb_path = bufPrintZ(&path_buf, "/sys/class/kfd/kfd/topology/nodes/{d}/mem_banks/0/properties", .{node}) catch null;
-            const vram_bytes: u64 = if (mb_path) |mp| blk_v: {
-                const mb_props = readSmallSysfs(mp.ptr, &text_buf) orelse break :blk_v 0;
-                break :blk_v parsePropU64(mb_props, "size_in_bytes") orelse 0;
-            } else 0;
+            var banks: [8]KfdMemBankInfo = undefined;
+            var n_banks: usize = 0;
+            var used_buf: [64]u8 = undefined;
+            for (0..8) |bank| {
+                const mb_path = bufPrintZ(&path_buf, "/sys/class/kfd/kfd/topology/nodes/{d}/mem_banks/{d}/properties", .{ node, bank }) catch break;
+                const mb_props = readSmallSysfs(mb_path.ptr, &text_buf) orelse break;
+                const ht_u64 = parseKfdPropU64(mb_props, "heap_type");
+                const sz_bytes = parseKfdPropU64(mb_props, "size_in_bytes") orelse 0;
+                const used_path = bufPrintZ(&path_buf, "/sys/class/kfd/kfd/topology/nodes/{d}/mem_banks/{d}/used_memory", .{ node, bank }) catch null;
+                const used_bytes: ?u64 = if (used_path) |up| blk_u: {
+                    const u_raw = readSmallSysfs(up.ptr, &used_buf) orelse break :blk_u null;
+                    const u_trim = std.mem.trim(u8, u_raw, " \t\r\n");
+                    break :blk_u std.fmt.parseInt(u64, u_trim, 10) catch null;
+                } else null;
+                banks[n_banks] = .{
+                    .heap_type = if (ht_u64) |v| @intCast(v) else null,
+                    .size_bytes = sz_bytes,
+                    .used_bytes = used_bytes,
+                };
+                n_banks += 1;
+            }
+            const vram_summary = sumKfdVramBanks(banks[0..n_banks]);
 
             if (count < out.len) {
                 out[count] = .{
@@ -523,7 +598,8 @@ const KfdAqlLinux = struct {
                     .cwsr_size = cwsr,
                     .ctl_stack_size = ctl,
                     .location_id = loc,
-                    .vram_bytes = vram_bytes,
+                    .vram_bytes = vram_summary.total_bytes,
+                    .vram_free_bytes = vram_summary.free_bytes,
                 };
                 count += 1;
             }
@@ -831,6 +907,7 @@ const KfdAqlLinux = struct {
                     .gfx_target = topo.gfx_target,
                     .location_id = topo.location_id,
                     .vram_bytes = topo.vram_bytes,
+                    .vram_free_bytes = topo.vram_free_bytes,
                 };
             }
             return info;
@@ -2137,4 +2214,33 @@ test "sdma_v4 ringWrapPadBytes and chunk counting" {
     try std.testing.expectEqual(@as(usize, 1), countChunks(sdma_v4.COPY_MAX_BYTES));
     try std.testing.expectEqual(@as(usize, 2), countChunks(sdma_v4.COPY_MAX_BYTES + 1));
     try std.testing.expectEqual(@as(usize, 5), countChunks(16 * 1024 * 1024));
+}
+
+test "sumKfdVramBanks aggregates non-ReBAR FB_PUBLIC + FB_PRIVATE banks" {
+    const mib: u64 = 1024 * 1024;
+    const banks = [_]KfdMemBankInfo{
+        .{ .heap_type = 1, .size_bytes = 256 * mib, .used_bytes = 12 * mib }, // FB_PUBLIC (BAR)
+        .{ .heap_type = 2, .size_bytes = 16128 * mib, .used_bytes = 100 * mib }, // FB_PRIVATE
+        .{ .heap_type = 0, .size_bytes = 65536 * mib, .used_bytes = 0 }, // SYSTEM (ignored)
+        .{ .heap_type = 3, .size_bytes = 4096 * mib, .used_bytes = 0 }, // GART (ignored)
+    };
+    const sum = sumKfdVramBanks(&banks);
+    try std.testing.expectEqual(16384 * mib, sum.total_bytes);
+    try std.testing.expectEqual((16384 - 112) * mib, sum.free_bytes);
+
+    // Fallback when used_memory is absent on one FB bank -> free_bytes = 0, total still sums
+    const no_used = [_]KfdMemBankInfo{
+        .{ .heap_type = 1, .size_bytes = 256 * mib, .used_bytes = 8 * mib },
+        .{ .heap_type = 2, .size_bytes = 7936 * mib, .used_bytes = null },
+    };
+    const sum_no_used = sumKfdVramBanks(&no_used);
+    try std.testing.expectEqual(8192 * mib, sum_no_used.total_bytes);
+    try std.testing.expectEqual(@as(u64, 0), sum_no_used.free_bytes);
+
+    // Fallback when heap_type missing on bank 0
+    const legacy = [_]KfdMemBankInfo{
+        .{ .heap_type = null, .size_bytes = 8192 * mib, .used_bytes = null },
+    };
+    const sum_legacy = sumKfdVramBanks(&legacy);
+    try std.testing.expectEqual(8192 * mib, sum_legacy.total_bytes);
 }

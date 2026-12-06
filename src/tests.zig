@@ -21,6 +21,7 @@ comptime {
     _ = @import("loader/hix2pack.zig");
     _ = @import("model/qwen4/ngram.zig");
     _ = @import("model/qwen4/pack_test.zig");
+    _ = @import("model/qwen4/runner.zig");
 }
 
 test "unet skip mapping for 12-layer Vektor-1" {

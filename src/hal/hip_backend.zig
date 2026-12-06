@@ -272,9 +272,9 @@ pub const HipBackend = struct {
                 self.sync_streams[i] = sync_st;
             }
 
+            var vram_free: usize = 0;
             var vram_total: usize = 0;
             if (self.api.hipMemGetInfo) |getInfo| {
-                var vram_free: usize = 0;
                 _ = getInfo(&vram_free, &vram_total);
             }
 
@@ -299,6 +299,7 @@ pub const HipBackend = struct {
                 .gfx_target = gfx_target,
                 .location_id = 0,
                 .vram_bytes = vram_total,
+                .vram_free_bytes = vram_free,
             };
         }
         self.num_devs = @intCast(gpu_indices.len);

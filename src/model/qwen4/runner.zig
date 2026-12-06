@@ -28,7 +28,7 @@ pub const Qwen4EngineConfig = struct {
     max_chunk: u32 = 256,
     max_active_seqs: usize = 2,
     served_model_name: []const u8 = "qwen4-35b-a3b",
-    ple_storage: PleStorageMode = .auto,
+    ple_storage: PleStorageMode = .disk,
     moe_offload_vram_mb: usize = 0,
     moe_offload_ram_mb: usize = 0,
     moe_offload_vram_slots_per_layer: usize = 0,
@@ -441,6 +441,249 @@ fn computeScratchVramBytes(mc: *const model_config.ModelConfig, max_seq: usize, 
     var scratch_bytes: usize = 64 * 1024;
     for (scratch_sizes) |sz| scratch_bytes += std.mem.alignForward(usize, @max(sz, 64), 256) + 256;
     return scratch_bytes;
+}
+
+pub const Qwen4VramPlan = struct {
+    static_weights_bytes: u64,
+    full_weights_bytes: u64,
+    moe_total_bytes: u64,
+    state_bytes: u64,
+    scratch_bytes: u64,
+    num_layers: u32,
+    num_qsa_layers: u32,
+    top_k: u32,
+    n_routed_experts: u32,
+    kv_bytes_per_token: u64,
+    fixed_non_moe_bytes: u64,
+    min_moe_vram_bytes: u64,
+};
+
+pub const AutoMoeVramResult = struct {
+    offload_moe: bool,
+    moe_vram_mb: usize,
+    fits: bool,
+    headroom_bytes: u64,
+    non_moe_bytes: u64,
+    full_bytes: u64,
+    usable_vram_bytes: u64,
+    max_seq_hint: u32,
+};
+
+fn computeStateArenaBytes(
+    allocator: std.mem.Allocator,
+    mc: *const model_config.ModelConfig,
+    num_ple: usize,
+    num_gdn: usize,
+    num_qsa: usize,
+    max_seq: usize,
+    max_active_seqs: usize,
+    kv_blocks_per_layer: usize,
+) !usize {
+    const H: usize = @intCast(mc.hidden_size);
+    const HC: usize = @intCast(mc.hc_count);
+    const HCH: usize = HC * H;
+    const h_k: usize = @intCast(mc.linear_num_key_heads);
+    const d_k: usize = @intCast(mc.linear_key_head_dim);
+    const h_v: usize = @intCast(mc.linear_num_value_heads);
+    const d_v: usize = @intCast(mc.linear_value_head_dim);
+    const c_gdn: usize = 2 * h_k * d_k + h_v * d_v;
+    const h_kv: usize = @intCast(mc.num_key_value_heads);
+    const D: usize = @intCast(mc.head_dim);
+    const i_d: usize = @intCast(mc.indexer_head_dim);
+    const i_comp: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_compress_ratio)));
+    const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) - 1) * @as(usize, @intCast(@max(@as(u32, 1), mc.ngram_size)));
+    const gdn_k_m1: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.linear_conv_kernel_dim)) - 1);
+    const num_blocks: usize = (max_seq + 15) / 16;
+    const num_comp_blocks: usize = (max_seq + i_comp - 1) / i_comp;
+
+    const ple_st_sz = HCH * ple_k_m1_dil * 2;
+    const gdn_cst_sz = c_gdn * gdn_k_m1 * 2;
+    const gdn_rec_sz = h_v * d_v * d_k * 4;
+    const qsa_ring_sz = i_comp * i_d * 2;
+    const qsa_comp_sz = num_comp_blocks * i_d * 2;
+
+    const non_kv_per_slot =
+        num_ple * (std.mem.alignForward(usize, ple_st_sz, 256) + 256) +
+        num_gdn * (std.mem.alignForward(usize, gdn_cst_sz, 256) + std.mem.alignForward(usize, gdn_rec_sz, 256) + 512) +
+        num_qsa * (std.mem.alignForward(usize, qsa_ring_sz, 256) + std.mem.alignForward(usize, qsa_comp_sz, 256) + 512);
+    const kv_blocks: usize = if (kv_blocks_per_layer > 0) kv_blocks_per_layer else max_active_seqs * num_blocks;
+    const qsa_specs = try allocator.alloc(KvPagerMod.KvLayerSpec, num_qsa);
+    defer allocator.free(qsa_specs);
+    @memset(qsa_specs, KvPagerMod.KvLayerSpec{ .window = 0 });
+    const kv_arena_bytes = if (num_qsa > 0)
+        KvPagerMod.KvPager.requiredArenaBytes(.fp16, qsa_specs, max_active_seqs, kv_blocks, max_seq, h_kv, D)
+    else
+        0;
+    return max_active_seqs * non_kv_per_slot + kv_arena_bytes + 16384;
+}
+
+/// Computes an exact VRAM footprint breakdown from `model.hix2pack` metadata.
+pub fn computeVramPlanFromPack(
+    allocator: std.mem.Allocator,
+    pack_path: []const u8,
+    max_seq: u32,
+    max_chunk: u32,
+    max_active_seqs: usize,
+    kv_blocks_per_layer: usize,
+) !Qwen4VramPlan {
+    var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
+    defer stream.deinit();
+    const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
+    defer allocator.free(cfg_bytes);
+    const mc = try model_config.parseConfigJson(allocator, cfg_bytes);
+    try pack_qwen4.validateQwen4KernelInvariants(&mc);
+
+    var num_ple: usize = 0;
+    var num_gdn: usize = 0;
+    var num_qsa: usize = 0;
+    for (0..@as(usize, @intCast(mc.num_hidden_layers))) |l| {
+        if (mc.isPleLayer(@intCast(l))) num_ple += 1;
+        if (mc.isFullAttnLayer(@intCast(l))) num_qsa += 1 else num_gdn += 1;
+    }
+
+    var moe_total_bytes: u64 = 0;
+    for (stream.entries) |ent| {
+        if (std.mem.endsWith(u8, ent.name, ".moe.w13.hi2v5blob") or
+            std.mem.endsWith(u8, ent.name, ".moe.w2.hi2v5blob"))
+        {
+            moe_total_bytes += ent.byte_len;
+        }
+    }
+
+    const static_weights_bytes: u64 = computeWeightVramBytes(stream.entries, mc.n_routed_experts, true);
+    const full_weights_bytes: u64 = computeWeightVramBytes(stream.entries, mc.n_routed_experts, false);
+    const seqs = @max(@as(usize, 1), max_active_seqs);
+    const state_bytes: u64 = try computeStateArenaBytes(
+        allocator,
+        &mc,
+        num_ple,
+        num_gdn,
+        num_qsa,
+        @intCast(max_seq),
+        seqs,
+        kv_blocks_per_layer,
+    );
+    const scratch_bytes: u64 = computeScratchVramBytes(&mc, @intCast(max_seq), @intCast(max_chunk));
+
+    const num_layers_u64: u64 = @intCast(mc.num_hidden_layers);
+    const n_exp_u64: u64 = @intCast(@max(@as(u32, 1), mc.n_routed_experts));
+    const top_k_u64: u64 = @intCast(@max(@as(u32, 1), mc.num_experts_per_tok));
+    const min_moe_vram_bytes: u64 = if (moe_total_bytes == 0) 0 else blk_min: {
+        const avg_exp = @max(@as(u64, 1), moe_total_bytes / @max(@as(u64, 1), num_layers_u64 * n_exp_u64));
+        const padded_exp = (avg_exp * 106 + 99) / 100;
+        break :blk_min padded_exp * num_layers_u64 * top_k_u64;
+    };
+
+    const h_kv: u64 = @intCast(mc.num_key_value_heads);
+    const D: u64 = @intCast(mc.head_dim);
+    const i_d: u64 = @intCast(mc.indexer_head_dim);
+    const i_comp: u64 = @max(@as(u64, 1), @as(u64, @intCast(mc.indexer_compress_ratio)));
+    const qsa_u64: u64 = @intCast(num_qsa);
+    const seqs_u64: u64 = @intCast(seqs);
+    const kv_bytes_per_token: u64 = seqs_u64 * qsa_u64 * (2 * h_kv * D * 2 + (i_d * 2) / i_comp) +
+        (@as(u64, @max(@as(u32, 1), max_chunk)) * 4) / i_comp;
+    const seq_dep_bytes: u64 = @as(u64, max_seq) * kv_bytes_per_token;
+    const fixed_non_moe_bytes: u64 = (static_weights_bytes + state_bytes + scratch_bytes) -| seq_dep_bytes;
+
+    return .{
+        .static_weights_bytes = static_weights_bytes,
+        .full_weights_bytes = full_weights_bytes,
+        .moe_total_bytes = moe_total_bytes,
+        .state_bytes = state_bytes,
+        .scratch_bytes = scratch_bytes,
+        .num_layers = mc.num_hidden_layers,
+        .num_qsa_layers = @intCast(num_qsa),
+        .top_k = mc.num_experts_per_tok,
+        .n_routed_experts = mc.n_routed_experts,
+        .kv_bytes_per_token = kv_bytes_per_token,
+        .fixed_non_moe_bytes = fixed_non_moe_bytes,
+        .min_moe_vram_bytes = min_moe_vram_bytes,
+    };
+}
+
+/// Chooses the largest safe `--moe-vram-mb` budget for `usable_vram_bytes` (or disables offloading if full weights fit).
+pub fn resolveAutoMoeVramMb(plan: Qwen4VramPlan, usable_vram_bytes: u64) AutoMoeVramResult {
+    const mib: u64 = 1024 * 1024;
+    const non_moe_bytes = plan.static_weights_bytes + plan.state_bytes + plan.scratch_bytes;
+    const full_bytes = plan.full_weights_bytes + plan.state_bytes + plan.scratch_bytes;
+    if (usable_vram_bytes == 0 or plan.moe_total_bytes == 0) {
+        return .{
+            .offload_moe = false,
+            .moe_vram_mb = 0,
+            .fits = true,
+            .headroom_bytes = 0,
+            .non_moe_bytes = non_moe_bytes,
+            .full_bytes = full_bytes,
+            .usable_vram_bytes = usable_vram_bytes,
+            .max_seq_hint = 0,
+        };
+    }
+
+    const headroom_bytes = @min(@as(u64, 512 * mib), @max(@as(u64, 320 * mib), usable_vram_bytes / 24));
+    const budget_total = usable_vram_bytes -| headroom_bytes;
+    if (full_bytes <= budget_total) {
+        return .{
+            .offload_moe = false,
+            .moe_vram_mb = 0,
+            .fits = true,
+            .headroom_bytes = headroom_bytes,
+            .non_moe_bytes = non_moe_bytes,
+            .full_bytes = full_bytes,
+            .usable_vram_bytes = usable_vram_bytes,
+            .max_seq_hint = 0,
+        };
+    }
+
+    const max_moe_mib: usize = @intCast((plan.moe_total_bytes + mib - 1) / mib);
+    const avail_for_moe = budget_total -| non_moe_bytes;
+    if (avail_for_moe >= plan.min_moe_vram_bytes and avail_for_moe >= 64 * mib) {
+        const avail_mib: usize = @intCast(avail_for_moe / mib);
+        const rounded_64: usize = (avail_mib / 64) * 64;
+        const min_mib: usize = @intCast((plan.min_moe_vram_bytes + mib - 1) / mib);
+        const mb: usize = if (rounded_64 >= min_mib and rounded_64 >= 64)
+            @min(rounded_64, max_moe_mib)
+        else
+            @min(avail_mib, max_moe_mib);
+        return .{
+            .offload_moe = true,
+            .moe_vram_mb = mb,
+            .fits = true,
+            .headroom_bytes = headroom_bytes,
+            .non_moe_bytes = non_moe_bytes,
+            .full_bytes = full_bytes,
+            .usable_vram_bytes = usable_vram_bytes,
+            .max_seq_hint = 0,
+        };
+    }
+
+    const min_64mib: usize = @max(@as(usize, 64), @as(usize, @intCast(((plan.min_moe_vram_bytes + 64 * mib - 1) / (64 * mib)) * 64)));
+    if (usable_vram_bytes >= non_moe_bytes + plan.min_moe_vram_bytes + 128 * mib) {
+        return .{
+            .offload_moe = true,
+            .moe_vram_mb = @min(min_64mib, max_moe_mib),
+            .fits = true,
+            .headroom_bytes = headroom_bytes,
+            .non_moe_bytes = non_moe_bytes,
+            .full_bytes = full_bytes,
+            .usable_vram_bytes = usable_vram_bytes,
+            .max_seq_hint = 0,
+        };
+    }
+
+    const seq_budget = budget_total -| plan.fixed_non_moe_bytes -| plan.min_moe_vram_bytes;
+    const raw_toks = seq_budget / @max(@as(u64, 1), plan.kv_bytes_per_token);
+    const aligned_4k: u64 = if (raw_toks >= 4096) (raw_toks / 4096) * 4096 else raw_toks;
+    const hint_u32: u32 = @intCast(@min(aligned_4k, std.math.maxInt(u32)));
+    return .{
+        .offload_moe = true,
+        .moe_vram_mb = 0,
+        .fits = false,
+        .headroom_bytes = headroom_bytes,
+        .non_moe_bytes = non_moe_bytes,
+        .full_bytes = full_bytes,
+        .usable_vram_bytes = usable_vram_bytes,
+        .max_seq_hint = hint_u32,
+    };
 }
 
 pub const Qwen4VramEstimate = struct {
@@ -1410,6 +1653,11 @@ pub const Qwen4Engine = struct {
         const qsa_ring_sz = i_comp * i_d * 2;
         const qsa_comp_sz = num_comp_blocks * i_d * 2;
 
+        const kv_blocks: usize = if (cfg.kv_blocks_per_layer > 0) cfg.kv_blocks_per_layer else cfg.max_active_seqs * num_blocks;
+        const qsa_specs = try allocator.alloc(KvPagerMod.KvLayerSpec, weights.num_qsa_layers);
+        defer allocator.free(qsa_specs);
+        @memset(qsa_specs, KvPagerMod.KvLayerSpec{ .window = 0 });
+
         const zero_descs_per_slot: usize = weights.num_ple_layers + 2 * weights.num_gdn_layers + weights.num_qsa_layers;
         const zero_descs_buf = try device.allocMem(
             0,
@@ -1465,19 +1713,16 @@ pub const Qwen4Engine = struct {
         const disk_ple_jobs = try allocator.alloc(ngram.DiskPleReader.GatherJob, num_ple_slices);
         errdefer allocator.free(disk_ple_jobs);
 
-        const non_kv_per_slot =
-            weights.num_ple_layers * (std.mem.alignForward(usize, ple_st_sz, 256) + 256) +
-            weights.num_gdn_layers * (std.mem.alignForward(usize, gdn_cst_sz, 256) + std.mem.alignForward(usize, gdn_rec_sz, 256) + 512) +
-            weights.num_qsa_layers * (std.mem.alignForward(usize, qsa_ring_sz, 256) + std.mem.alignForward(usize, qsa_comp_sz, 256) + 512);
-        const kv_blocks: usize = if (cfg.kv_blocks_per_layer > 0) cfg.kv_blocks_per_layer else cfg.max_active_seqs * num_blocks;
-        const qsa_specs = try allocator.alloc(KvPagerMod.KvLayerSpec, weights.num_qsa_layers);
-        defer allocator.free(qsa_specs);
-        @memset(qsa_specs, KvPagerMod.KvLayerSpec{ .window = 0 });
-        const kv_arena_bytes = if (weights.num_qsa_layers > 0)
-            KvPagerMod.KvPager.requiredArenaBytes(.fp16, qsa_specs, cfg.max_active_seqs, kv_blocks, max_seq, h_kv, D)
-        else
-            0;
-        const state_bytes = cfg.max_active_seqs * non_kv_per_slot + kv_arena_bytes + 16384;
+        const state_bytes = try computeStateArenaBytes(
+            allocator,
+            mc,
+            weights.num_ple_layers,
+            weights.num_gdn_layers,
+            weights.num_qsa_layers,
+            max_seq,
+            cfg.max_active_seqs,
+            cfg.kv_blocks_per_layer,
+        );
 
         var state_arena = try arena_mod.VramArena.init(device, 0, state_bytes, mem_kind);
         errdefer state_arena.deinit(device);
@@ -4419,3 +4664,73 @@ pub const Qwen4Engine = struct {
         return .{ .ptr = self, .vtable = &BACKEND_VTABLE };
     }
 };
+
+test "resolveAutoMoeVramMb sizes Qwen4-35B-A3B across 8G, 16G, and 24G GPUs" {
+    const mib: u64 = 1024 * 1024;
+    const mc = qwen4_cfg.defaultModelConfig();
+    const num_ple = countPleLayers(&mc);
+    const num_qsa: usize = @as(usize, mc.num_hidden_layers) / @as(usize, mc.full_attention_interval);
+    const num_gdn: usize = @as(usize, mc.num_hidden_layers) - num_qsa;
+    const static_bytes: u64 = 3450 * mib;
+    const moe_total: u64 = 15872 * mib;
+    const full_bytes: u64 = static_bytes + moe_total;
+    const min_moe: u64 = 540 * mib;
+    const kv_per_tok: u64 = @as(u64, num_qsa) * (2 * @as(u64, mc.num_key_value_heads) * @as(u64, mc.head_dim) * 2 +
+        (@as(u64, mc.indexer_head_dim) * 2) / @as(u64, mc.indexer_compress_ratio));
+
+    const makePlan = struct {
+        fn build(
+            mcfg: *const model_config.ModelConfig,
+            n_ple: usize,
+            n_gdn: usize,
+            n_qsa: usize,
+            k_per_tok: u64,
+            seq: u32,
+        ) !Qwen4VramPlan {
+            const st_bytes: u64 = try computeStateArenaBytes(std.testing.allocator, mcfg, n_ple, n_gdn, n_qsa, seq, 1, 0);
+            const sc_bytes: u64 = computeScratchVramBytes(mcfg, seq, 256);
+            const non_moe_now = static_bytes + st_bytes + sc_bytes;
+            return .{
+                .static_weights_bytes = static_bytes,
+                .full_weights_bytes = full_bytes,
+                .moe_total_bytes = moe_total,
+                .state_bytes = st_bytes,
+                .scratch_bytes = sc_bytes,
+                .num_layers = mcfg.num_hidden_layers,
+                .num_qsa_layers = @intCast(n_qsa),
+                .top_k = mcfg.num_experts_per_tok,
+                .n_routed_experts = mcfg.n_routed_experts,
+                .kv_bytes_per_token = k_per_tok,
+                .fixed_non_moe_bytes = non_moe_now -| (@as(u64, seq) * k_per_tok),
+                .min_moe_vram_bytes = min_moe,
+            };
+        }
+    }.build;
+
+    const p128k = try makePlan(&mc, num_ple, num_gdn, num_qsa, kv_per_tok, 131072);
+    const r8g_128k = resolveAutoMoeVramMb(p128k, 8176 * mib);
+    try std.testing.expect(r8g_128k.fits);
+    try std.testing.expect(r8g_128k.offload_moe);
+    try std.testing.expect(r8g_128k.moe_vram_mb >= 1280 and r8g_128k.moe_vram_mb <= 1792);
+
+    const p4k = try makePlan(&mc, num_ple, num_gdn, num_qsa, kv_per_tok, 4096);
+    const r8g_4k = resolveAutoMoeVramMb(p4k, 8176 * mib);
+    try std.testing.expect(r8g_4k.fits);
+    try std.testing.expect(r8g_4k.offload_moe);
+    try std.testing.expect(r8g_4k.moe_vram_mb >= 4096 and r8g_4k.moe_vram_mb <= 4480);
+
+    const r16g_128k = resolveAutoMoeVramMb(p128k, 16384 * mib);
+    try std.testing.expect(r16g_128k.fits);
+    try std.testing.expect(r16g_128k.offload_moe);
+    try std.testing.expect(r16g_128k.moe_vram_mb >= 9216 and r16g_128k.moe_vram_mb <= 10240);
+
+    const r24g_128k = resolveAutoMoeVramMb(p128k, 24576 * mib);
+    try std.testing.expect(r24g_128k.fits);
+    try std.testing.expect(!r24g_128k.offload_moe);
+    try std.testing.expectEqual(@as(usize, 0), r24g_128k.moe_vram_mb);
+
+    const p256k = try makePlan(&mc, num_ple, num_gdn, num_qsa, kv_per_tok, 262144);
+    const r8g_256k = resolveAutoMoeVramMb(p256k, 8176 * mib);
+    try std.testing.expect(!r8g_256k.fits);
+    try std.testing.expect(r8g_256k.max_seq_hint >= 131072 and r8g_256k.max_seq_hint < 262144);
+}

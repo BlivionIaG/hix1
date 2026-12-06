@@ -210,6 +210,12 @@ fn runMoeCalibration(
     };
 }
 
+const MoeVramMode = enum {
+    auto,
+    fixed,
+    off,
+};
+
 fn runQwen4Command(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -234,7 +240,8 @@ fn runQwen4Command(
     ple_storage: Qwen4Runner.PleStorageMode,
     kv_offload_ram_mb: usize,
     kv_offload_disk: ?[]const u8,
-    moe_vram_mb: usize,
+    moe_vram_mode: MoeVramMode,
+    moe_vram_mb_arg: usize,
     moe_ram_mb: usize,
     moe_disk: ?[]const u8,
     moe_lookahead: bool,
@@ -317,9 +324,73 @@ fn runQwen4Command(
         break :blk null;
     };
 
+    const cli_max_active_seqs: usize = 1;
+    const effective_moe_vram_mb: usize = switch (moe_vram_mode) {
+        .off => 0,
+        .fixed => moe_vram_mb_arg,
+        .auto => blk_auto: {
+            const gpu0 = auto_dev.topo.gpus[0];
+            const usable_vram: u64 = if (gpu0.vram_free_bytes > 0 and gpu0.vram_bytes > 0)
+                @min(gpu0.vram_bytes, gpu0.vram_free_bytes)
+            else if (gpu0.vram_bytes > 0)
+                gpu0.vram_bytes
+            else
+                gpu0.vram_free_bytes;
+            const plan = try Qwen4Runner.computeVramPlanFromPack(
+                allocator,
+                pack_path,
+                max_seq,
+                max_chunk,
+                cli_max_active_seqs,
+                0,
+            );
+            const res = Qwen4Runner.resolveAutoMoeVramMb(plan, usable_vram);
+            const mib_u64: u64 = 1024 * 1024;
+            if (!res.fits) {
+                try out.print(
+                    "error: requested --max-seq {d} does not fit in {d} MiB GPU VRAM " ++
+                        "(non_moe={d} MiB + min_moe={d} MiB + headroom={d} MiB > usable). " ++
+                        "Retry with --max-seq {d} or fewer.\n",
+                    .{
+                        max_seq,
+                        res.usable_vram_bytes / mib_u64,
+                        res.non_moe_bytes / mib_u64,
+                        (plan.min_moe_vram_bytes + mib_u64 - 1) / mib_u64,
+                        res.headroom_bytes / mib_u64,
+                        res.max_seq_hint,
+                    },
+                );
+                return 1;
+            }
+            if (res.offload_moe) {
+                try out.print(
+                    "[hix1] Auto VRAM sizing ({d} MiB GPU, max_seq={d}): non_moe={d} MiB, headroom={d} MiB -> --moe-vram-mb {d}\n",
+                    .{
+                        res.usable_vram_bytes / mib_u64,
+                        max_seq,
+                        res.non_moe_bytes / mib_u64,
+                        res.headroom_bytes / mib_u64,
+                        res.moe_vram_mb,
+                    },
+                );
+            } else if (usable_vram > 0) {
+                try out.print(
+                    "[hix1] Auto VRAM sizing ({d} MiB GPU, max_seq={d}): full model fits ({d} MiB) -> MoE offload disabled\n",
+                    .{
+                        res.usable_vram_bytes / mib_u64,
+                        max_seq,
+                        res.full_bytes / mib_u64,
+                    },
+                );
+            }
+            try out.flush();
+            break :blk_auto res.moe_vram_mb;
+        },
+    };
+
     var owned_prof_path: ?[]u8 = null;
     defer if (owned_prof_path) |p| allocator.free(p);
-    const resolved_prof_path: ?[]const u8 = if (no_moe_profile or moe_vram_mb == 0)
+    const resolved_prof_path: ?[]const u8 = if (no_moe_profile or effective_moe_vram_mb == 0)
         null
     else if (moe_profile_opt) |mp|
         mp
@@ -348,11 +419,11 @@ fn runQwen4Command(
     const cfg: Qwen4Runner.Qwen4EngineConfig = .{
         .max_seq_len = max_seq,
         .max_chunk = max_chunk,
-        .max_active_seqs = 2,
+        .max_active_seqs = cli_max_active_seqs,
         .ple_storage = ple_storage,
         .kv_offload_ram_mb = kv_offload_ram_mb,
         .kv_offload_disk_path = kv_offload_disk,
-        .moe_offload_vram_mb = moe_vram_mb,
+        .moe_offload_vram_mb = effective_moe_vram_mb,
         .moe_offload_ram_mb = moe_ram_mb,
         .moe_offload_disk_path = moe_disk,
         .moe_lookahead = moe_lookahead,
@@ -378,7 +449,7 @@ fn runQwen4Command(
 
     if (profile_moe) {
         if (eng.w.moe_profile == null or resolved_prof_path == null) {
-            try out.print("error: --profile-moe requires --moe-vram-mb > 0 and profile enabled (omit --no-moe-profile)\n", .{});
+            try out.print("error: --profile-moe requires MoE offloading active (omit --no-moe-offload) and profile enabled (omit --no-moe-profile)\n", .{});
             return 1;
         }
         try out.print("[hix1] Tuning MoE expert placement -> {s}...\n", .{resolved_prof_path.?});
@@ -404,7 +475,7 @@ fn runQwen4Command(
         return 0;
     }
 
-    if (moe_vram_mb > 0 and !no_moe_profile and resolved_prof_path != null) {
+    if (effective_moe_vram_mb > 0 and !no_moe_profile and resolved_prof_path != null) {
         if (eng.w.moe_profile) |prof| {
             if (prof.total_tokens == 0) {
                 try out.print("[hix1] No MoE profile found at {s} -- tuning hot expert placement first...\n", .{resolved_prof_path.?});
@@ -688,11 +759,12 @@ pub fn main(init: std.process.Init) !u8 {
     var use_pipeline = true;
     var arch_choice: ArchChoice = .auto;
     var backend_choice: DeviceHal.AutoBackendChoice = .auto;
-    var ple_storage: Qwen4Runner.PleStorageMode = .auto;
+    var ple_storage: Qwen4Runner.PleStorageMode = .disk;
     var hsaco_dir_opt: ?[]const u8 = null;
     var pack_qwen4_opt: ?[]const u8 = null;
     var kv_offload_ram_mb: usize = 0;
     var kv_offload_disk: ?[]const u8 = null;
+    var moe_vram_mode: MoeVramMode = .auto;
     var moe_vram_mb: usize = 0;
     var moe_ram_mb: usize = 0;
     var moe_disk: ?[]const u8 = null;
@@ -794,7 +866,22 @@ pub fn main(init: std.process.Init) !u8 {
             kv_offload_disk = args[i];
         } else if (std.mem.eql(u8, a, "--moe-vram-mb") and i + 1 < args.len) {
             i += 1;
-            moe_vram_mb = try std.fmt.parseInt(usize, args[i], 10);
+            if (std.mem.eql(u8, args[i], "auto")) {
+                moe_vram_mode = .auto;
+                moe_vram_mb = 0;
+            } else {
+                const parsed_mb = try std.fmt.parseInt(usize, args[i], 10);
+                if (parsed_mb == 0) {
+                    moe_vram_mode = .off;
+                    moe_vram_mb = 0;
+                } else {
+                    moe_vram_mode = .fixed;
+                    moe_vram_mb = parsed_mb;
+                }
+            }
+        } else if (std.mem.eql(u8, a, "--no-moe-offload")) {
+            moe_vram_mode = .off;
+            moe_vram_mb = 0;
         } else if (std.mem.eql(u8, a, "--moe-ram-mb") and i + 1 < args.len) {
             i += 1;
             moe_ram_mb = try std.fmt.parseInt(usize, args[i], 10);
@@ -844,10 +931,11 @@ pub fn main(init: std.process.Init) !u8 {
                     "  [--verify-batch] [--verify-qwen4] [--pack-qwen4 OUT.hix2pack] [--hsaco-dir DIR]\n" ++
                     "  [--dump-logits FILE] [--bench] [--bench-scale [--skip-ctx]]\n" ++
                     "  [--no-graph] [--no-pipeline] [--no-cache] [--cache-dir DIR]\n" ++
-                    "  [--kv-offload-ram-mb N] [--kv-offload-disk PATH] [--ple-storage auto|ram|disk]\n" ++
-                    "  [--moe-vram-mb N] [--moe-ram-mb N] [--moe-disk PATH] [--moe-lookahead | --moe-no-lookahead]\n" ++
-                    "  [--moe-profile PATH | --no-moe-profile] [--profile-moe [--profile-file FILE]] [--moe-prefetch | --moe-no-prefetch]\n" ++
-                    "  [--max-seq 32768] [--max-chunk 256] [--gpu 0]\n",
+                    "  [--kv-offload-ram-mb N] [--kv-offload-disk PATH] [--ple-storage disk|ram|auto]\n" ++
+                    "  [--moe-vram-mb auto|N|0] [--no-moe-offload] [--moe-ram-mb N] [--moe-disk PATH]\n" ++
+                    "  [--moe-lookahead | --moe-no-lookahead] [--moe-profile PATH | --no-moe-profile]\n" ++
+                    "  [--profile-moe [--profile-file FILE]] [--moe-prefetch | --moe-no-prefetch]\n" ++
+                    "  [--max-seq 131072] [--max-chunk 256] [--gpu 0]\n",
                 .{},
             );
             return 0;
@@ -887,12 +975,13 @@ pub fn main(init: std.process.Init) !u8 {
             tok_path_opt,
             prompt_opt,
             prompt_ids_opt,
-            if (max_seq_set) max_seq else 8192,
+            if (max_seq_set) max_seq else 131072,
             max_chunk,
             max_new,
             ple_storage,
             kv_offload_ram_mb,
             kv_offload_disk,
+            moe_vram_mode,
             moe_vram_mb,
             moe_ram_mb,
             moe_disk,
