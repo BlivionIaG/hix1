@@ -825,14 +825,6 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
             reinterpret_cast<G_CPTR(uint32_t)>(desc->block_off_va)[g]);
         w_blk = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va) + blk_off;
     }
-    const uint32_t cb2_i8 = desc->cb2_i8;
-    const uint32_t cb3_pos = desc->cb3_i8_pos;
-    const uint32_t cb3_neg = desc->cb3_i8_neg;
-    const uint32_t cb4_0 = desc->cb4_i8[0];
-    const uint32_t cb4_1 = desc->cb4_i8[1];
-    const uint32_t cb4_2 = desc->cb4_i8[2];
-    const uint32_t cb4_3 = desc->cb4_i8[3];
-
     const int nrg = static_cast<int>((ci_count + 7) >> 3);
     const int nrows = (kV5GemmBM < (nrg * 8)) ? kV5GemmBM : (nrg * 8);
     const int nchunks = static_cast<int>(k_cols) / kV5GemmBK;
@@ -867,52 +859,65 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
         __syncthreads();
 
         if (wave_active) {
-            uint32_t w1_save = 0u, w2_save = 0u;
             #pragma unroll 1
-            for (int step = 0; step < 8; ++step) {
-                uint32_t q[4];
+            for (int step = 0; step < 16; ++step) {
+                uint32_t q0 = 0u, q1 = 0u;
                 if (nb == 8u) {
-                    const uint64_t step_off = static_cast<uint64_t>(ck * 8 + step) * 4u * 64u;
-                    #pragma unroll
-                    for (int s = 0; s < 4; ++s) {
-                        q[s] = w_blk[step_off + static_cast<uint64_t>(s) * 64u + lane];
-                    }
+                    const uint64_t step_off = static_cast<uint64_t>(ck * 16 + step) * 2u * 64u;
+                    q0 = w_blk[step_off + lane];
+                    q1 = w_blk[step_off + 64u + lane];
                 } else if (nb == 4u) {
-                    const uint64_t step_off = static_cast<uint64_t>(ck * 8 + step) * 2u * 64u;
-                    const uint32_t w0 = w_blk[step_off + 0u + lane];
-                    const uint32_t w1 = w_blk[step_off + 64u + lane];
-                    hix2_v5_unpack_i4_2(w0, cb4_0, cb4_1, cb4_2, cb4_3, q[0], q[1]);
-                    hix2_v5_unpack_i4_2(w1, cb4_0, cb4_1, cb4_2, cb4_3, q[2], q[3]);
-                } else if (nb == 3u) {
-                    if ((step & 1) == 0) {
-                        const uint32_t g3 = static_cast<uint32_t>(ck * 4 + (step >> 1));
-                        const uint64_t goff = static_cast<uint64_t>(g3 * 3u) * 64u;
-                        const uint32_t w0 = w_blk[goff + 0u + lane];
-                        w1_save = w_blk[goff + 64u + lane];
-                        w2_save = w_blk[goff + 128u + lane];
-                        hix2_v5_unpack_i3_4_lo(w0, w1_save, cb3_pos, cb3_neg, q);
-                    } else {
-                        hix2_v5_unpack_i3_4_hi(w1_save, w2_save, cb3_pos, cb3_neg, q);
-                    }
-                } else {
-                    const uint64_t step_off = static_cast<uint64_t>(ck * 8 + step) * 64u;
+                    const uint64_t step_off = static_cast<uint64_t>(ck * 16 + step) * 64u;
                     const uint32_t w0 = w_blk[step_off + lane];
-                    hix2_v5_unpack_i2_4(w0, cb2_i8, q);
+                    hix2_v5_unpack_i4_2(w0, desc->cb4_i8[0], desc->cb4_i8[1], desc->cb4_i8[2], desc->cb4_i8[3], q0, q1);
+                } else if (nb == 3u) {
+                    const uint32_t g3 = static_cast<uint32_t>(ck * 4 + (step >> 2));
+                    const uint64_t goff = static_cast<uint64_t>(g3 * 3u) * 64u;
+                    const uint32_t cb3_pos = desc->cb3_i8_pos;
+                    const uint32_t cb3_neg = desc->cb3_i8_neg;
+                    const int sub = step & 3;
+                    uint32_t s0, s1;
+                    if (sub == 0) {
+                        const uint32_t w0 = w_blk[goff + lane];
+                        s0 = w0 & 0x07070707u;
+                        s1 = (w0 >> 3) & 0x07070707u;
+                    } else if (sub == 1) {
+                        const uint32_t w0 = w_blk[goff + lane];
+                        const uint32_t w1 = w_blk[goff + 64u + lane];
+                        s0 = ((w0 >> 6) & 0x03030303u) | ((w1 & 0x01010101u) << 2);
+                        s1 = (w1 >> 1) & 0x07070707u;
+                    } else if (sub == 2) {
+                        const uint32_t w1 = w_blk[goff + 64u + lane];
+                        const uint32_t w2 = w_blk[goff + 128u + lane];
+                        s0 = (w1 >> 4) & 0x07070707u;
+                        s1 = ((w1 >> 7) & 0x01010101u) | ((w2 & 0x03030303u) << 1);
+                    } else {
+                        const uint32_t w2 = w_blk[goff + 128u + lane];
+                        s0 = (w2 >> 2) & 0x07070707u;
+                        s1 = (w2 >> 5) & 0x07070707u;
+                    }
+                    q0 = hix2_v_perm_u32(cb3_neg, cb3_pos, s0);
+                    q1 = hix2_v_perm_u32(cb3_neg, cb3_pos, s1);
+                } else {
+                    const uint64_t step_off = static_cast<uint64_t>(ck * 8 + (step >> 1)) * 64u;
+                    const uint32_t w0 = w_blk[step_off + lane];
+                    const uint32_t cb2_i8 = desc->cb2_i8;
+                    const uint32_t sh = static_cast<uint32_t>((step & 1) * 4);
+                    q0 = hix2_v_perm_u32(cb2_i8, cb2_i8, (w0 >> sh) & 0x03030303u);
+                    q1 = hix2_v_perm_u32(cb2_i8, cb2_i8, (w0 >> (sh + 2u)) & 0x03030303u);
                 }
 
-                const int8_t* a_step = lds_a + step * 16;
+                const int8_t* a_step = lds_a + step * 8;
                 #pragma unroll
                 for (int rg = 0; rg < 4; ++rg) {
                     if (rg < nrg) {
                         #pragma unroll
                         for (int mi = 0; mi < 8; ++mi) {
                             const int m = rg * 8 + mi;
-                            const uint4 av = *reinterpret_cast<const uint4*>(a_step + m * kV5GemmBK);
+                            const uint2 av = *reinterpret_cast<const uint2*>(a_step + m * kV5GemmBK);
                             int32_t c0 = acc[m];
-                            c0 = sdot4_i8(static_cast<int32_t>(q[0]), static_cast<int32_t>(av.x), c0);
-                            c0 = sdot4_i8(static_cast<int32_t>(q[1]), static_cast<int32_t>(av.y), c0);
-                            c0 = sdot4_i8(static_cast<int32_t>(q[2]), static_cast<int32_t>(av.z), c0);
-                            c0 = sdot4_i8(static_cast<int32_t>(q[3]), static_cast<int32_t>(av.w), c0);
+                            c0 = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(av.x), c0);
+                            c0 = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(av.y), c0);
                             acc[m] = c0;
                         }
                     }
