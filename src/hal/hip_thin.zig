@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const hal = @import("hal.zig");
 
@@ -68,19 +69,31 @@ const hipMemcpyDeviceToHost: c_int = 2;
 const hipMemcpyDeviceToDevice: c_int = 3;
 
 fn openHipLib(allocator: std.mem.Allocator) hal.Error!std.DynLib {
-    const candidates = [_][]const u8{
+    const candidates: []const []const u8 = if (builtin.os.tag == .macos) &.{
         "libamdhip64.dylib",
         build_options.hipmac_lib_dir ++ "/libamdhip64.dylib",
+    } else &.{
+        "libamdhip64.so",
         "/opt/rocm/lib/libamdhip64.so",
+        "/opt/rocm/lib64/libamdhip64.so",
     };
     for (candidates) |path| {
         if (std.DynLib.open(path)) |lib| return lib else |_| {}
     }
-    if (std.c.getenv("HIPMAC_ROOT")) |root_c| {
-        const root = std.mem.span(root_c);
-        const full = std.fmt.allocPrint(allocator, "{s}/zig-out/lib/libamdhip64.dylib", .{root}) catch return error.DynLibFailed;
-        defer allocator.free(full);
-        if (std.DynLib.open(full)) |lib| return lib else |_| {}
+    if (builtin.os.tag == .macos) {
+        if (std.c.getenv("HIPMAC_ROOT")) |root_c| {
+            const root = std.mem.span(root_c);
+            const full = std.fmt.allocPrint(allocator, "{s}/zig-out/lib/libamdhip64.dylib", .{root}) catch return error.DynLibFailed;
+            defer allocator.free(full);
+            if (std.DynLib.open(full)) |lib| return lib else |_| {}
+        }
+    } else {
+        if (std.c.getenv("ROCM_PATH")) |rocm_c| {
+            const rocm = std.mem.span(rocm_c);
+            const full = std.fmt.allocPrint(allocator, "{s}/lib/libamdhip64.so", .{rocm}) catch return error.DynLibFailed;
+            defer allocator.free(full);
+            if (std.DynLib.open(full)) |lib| return lib else |_| {}
+        }
     }
     return error.DynLibFailed;
 }
@@ -125,10 +138,12 @@ pub const Device = struct {
     hipmacGetMetrics: ?FnHipmacGetMetrics,
 
     pub fn init(allocator: std.mem.Allocator, device_id: u32) hal.Error!Device {
-        // Default hipmac concurrency settings (user env vars still win via overwrite=0).
-        _ = setenv("HIPMAC_BATCH", "64", 0);
-        _ = setenv("HIPMAC_IB", "1", 0);
-        _ = setenv("HIPMAC_IB_ELIDE", "1", 0);
+        if (builtin.os.tag == .macos) {
+            // Default hipmac concurrency settings (user env vars still win via overwrite=0).
+            _ = setenv("HIPMAC_BATCH", "64", 0);
+            _ = setenv("HIPMAC_IB", "1", 0);
+            _ = setenv("HIPMAC_IB_ELIDE", "1", 0);
+        }
 
         var lib = try openHipLib(allocator);
         errdefer lib.close();

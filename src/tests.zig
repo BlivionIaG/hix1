@@ -4,6 +4,25 @@ const model_mod = @import("model/vektor1.zig");
 const kv_mod = @import("mem/kv_cache.zig");
 const prefix_mod = @import("mem/prefix_cache.zig");
 
+comptime {
+    _ = @import("util");
+    _ = @import("hal/device.zig");
+    _ = @import("hal/elf_hsaco.zig");
+    _ = @import("hal/hip_backend.zig");
+    _ = @import("hal/kfd_aql.zig");
+    _ = @import("mem/vpage.zig");
+    _ = @import("mem/vpage_test.zig");
+    _ = @import("mem/expert_profile.zig");
+    _ = @import("mem/expert_pager.zig");
+    _ = @import("mem/radix_tree.zig");
+    _ = @import("mem/kv_offload.zig");
+    _ = @import("loader/hi2_v5.zig");
+    _ = @import("loader/hix2_safetensors.zig");
+    _ = @import("loader/hix2pack.zig");
+    _ = @import("model/qwen4/ngram.zig");
+    _ = @import("model/qwen4/pack_test.zig");
+}
+
 test "unet skip mapping for 12-layer Vektor-1" {
     const cfg = cfg_mod.ModelConfig{
         .layers = 12,

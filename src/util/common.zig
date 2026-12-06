@@ -1,0 +1,243 @@
+const std = @import("std");
+pub const os = @import("os.zig");
+
+pub const nowNs = os.nowNs;
+pub const writeAllFd = os.writeAllFd;
+pub const readExactFd = os.readExactFd;
+pub const preadExactFd = os.preadExactFd;
+pub const pwriteExactFd = os.pwriteExactFd;
+
+pub fn f16BitsToF32(b: u16) f32 {
+    return @floatCast(@as(f16, @bitCast(b)));
+}
+
+pub fn f16BitsToF64(b: u16) f64 {
+    return @floatCast(@as(f16, @bitCast(b)));
+}
+
+pub fn bf16BitsToF32(b: u16) f32 {
+    return @bitCast(@as(u32, b) << 16);
+}
+
+pub fn bf16BitsToF64(b: u16) f64 {
+    return @floatCast(bf16BitsToF32(b));
+}
+
+pub fn bf16BitsToF16Bits(b: u16) u16 {
+    return @bitCast(@as(f16, @floatCast(bf16BitsToF32(b))));
+}
+
+pub fn bf16BytesToF16(allocator: std.mem.Allocator, src_bytes: []const u8) ![]u16 {
+    if ((src_bytes.len & 1) != 0) return error.LengthMismatch;
+    const n = src_bytes.len / 2;
+    const out = try allocator.alloc(u16, n);
+    for (0..n) |i| {
+        const b = std.mem.readInt(u16, src_bytes[i * 2 ..][0..2], .little);
+        out[i] = bf16BitsToF16Bits(b);
+    }
+    return out;
+}
+
+pub fn bf16BytesToF32(allocator: std.mem.Allocator, src_bytes: []const u8) ![]f32 {
+    if ((src_bytes.len & 1) != 0) return error.LengthMismatch;
+    const n = src_bytes.len / 2;
+    const out = try allocator.alloc(f32, n);
+    for (0..n) |i| {
+        const b = std.mem.readInt(u16, src_bytes[i * 2 ..][0..2], .little);
+        out[i] = bf16BitsToF32(b);
+    }
+    return out;
+}
+
+pub fn cosineSimilarityF32(a: []const f32, b: []const f32) f64 {
+    var dot: f64 = 0.0;
+    var na: f64 = 0.0;
+    var nb: f64 = 0.0;
+    for (a, b) |x, y| {
+        const fx: f64 = @floatCast(x);
+        const fy: f64 = @floatCast(y);
+        dot += fx * fy;
+        na += fx * fx;
+        nb += fy * fy;
+    }
+    const denom = @sqrt(na) * @sqrt(nb);
+    return if (denom > 0.0) (dot / denom) else 0.0;
+}
+
+pub fn cosineSimilarityBf16(a: []const u16, b: []const u16) f64 {
+    var dot: f64 = 0.0;
+    var na: f64 = 0.0;
+    var nb: f64 = 0.0;
+    for (a, b) |xb, yb| {
+        const fx: f64 = bf16BitsToF64(xb);
+        const fy: f64 = bf16BitsToF64(yb);
+        dot += fx * fy;
+        na += fx * fx;
+        nb += fy * fy;
+    }
+    const denom = @sqrt(na) * @sqrt(nb);
+    return if (denom > 0.0) (dot / denom) else 0.0;
+}
+
+pub fn rankInLogits(logits: []const f32, tok: u32) usize {
+    if (tok >= logits.len) return logits.len + 1;
+    const tv = logits[tok];
+    var rank: usize = 1;
+    for (logits) |v| {
+        if (v > tv) rank += 1;
+    }
+    return rank;
+}
+
+var tmp_dir_seq_counter: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+
+pub fn createPrivateTmpDir(allocator: std.mem.Allocator, prefix: []const u8) ![]u8 {
+    const pid = os.getpid();
+    for (0..256) |_| {
+        const seq = tmp_dir_seq_counter.fetchAdd(1, .monotonic);
+        const dir_z = try std.fmt.allocPrintSentinel(allocator, "{s}_{d}_{d}", .{ prefix, pid, seq }, 0);
+        os.mkdirPrivate(dir_z.ptr) catch |err| {
+            allocator.free(dir_z);
+            if (err == error.PathAlreadyExists) continue;
+            return err;
+        };
+        const out_dir = allocator.dupe(u8, dir_z) catch |e| {
+            os.rmdir(dir_z.ptr);
+            allocator.free(dir_z);
+            return e;
+        };
+        allocator.free(dir_z);
+        return out_dir;
+    }
+    return error.TooManyTmpRetries;
+}
+
+pub fn readFileMalloc(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8 {
+    const path_z = try allocator.allocSentinel(u8, path.len, 0);
+    defer allocator.free(path_z);
+    @memcpy(path_z, path);
+
+    const fd = try os.openReadOnly(path_z.ptr);
+    defer os.close(fd);
+
+    const file_size = try os.fileSize(fd);
+    if (file_size > max_bytes) return error.FileTooBig;
+
+    const out = try allocator.alloc(u8, file_size);
+    errdefer allocator.free(out);
+    try os.preadExactFd(fd, out, 0);
+    return out;
+}
+
+pub fn roundF16(v: f64) f64 {
+    const h: f16 = @floatCast(v);
+    return @floatCast(h);
+}
+
+pub fn f64ToF16Bits(v: f64) u16 {
+    return @bitCast(@as(f16, @floatCast(v)));
+}
+
+pub const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+pub const SPLITMIX_M1: u64 = 0xBF58_476D_1CE4_E5B9;
+pub const SPLITMIX_M2: u64 = 0x94D0_49BB_1331_11EB;
+
+pub fn splitmix64(v_in: u64) u64 {
+    var v = v_in +% SPLITMIX_GAMMA;
+    v = (v ^ (v >> 30)) *% SPLITMIX_M1;
+    v = (v ^ (v >> 27)) *% SPLITMIX_M2;
+    return v ^ (v >> 31);
+}
+
+pub fn argmaxF32(logits: []const f32) u32 {
+    var best_v: f32 = -std.math.inf(f32);
+    var best_i: u32 = 0;
+    for (logits, 0..) |v, idx| {
+        if (!std.math.isNan(v) and v > best_v) {
+            best_v = v;
+            best_i = @intCast(idx);
+        }
+    }
+    return best_i;
+}
+
+pub const ErrorStats = struct {
+    max_abs: f64,
+    rel_l2: f64,
+    ref_max_abs: f64 = 0.0,
+
+    pub fn exceedsRel(self: ErrorStats, max_rel: f64) bool {
+        return !(self.rel_l2 <= max_rel) or !std.math.isFinite(self.max_abs);
+    }
+
+    pub fn exceedsAbs(self: ErrorStats, max_abs_tol: f64) bool {
+        return !(self.max_abs <= max_abs_tol) or !std.math.isFinite(self.rel_l2);
+    }
+};
+
+fn compareWithConv(
+    comptime TGot: type,
+    comptime TRef: type,
+    got: []const TGot,
+    ref: []const TRef,
+    comptime toF64Got: fn (TGot) f64,
+    comptime toF64Ref: fn (TRef) f64,
+) ErrorStats {
+    var max_err: f64 = 0.0;
+    var diff_sq: f64 = 0.0;
+    var ref_sq: f64 = 0.0;
+    var ref_max: f64 = 0.0;
+    for (got, ref) |gv, rv| {
+        const g = toF64Got(gv);
+        const r = toF64Ref(rv);
+        const d = @abs(g - r);
+        if (d > max_err) max_err = d;
+        if (@abs(r) > ref_max) ref_max = @abs(r);
+        diff_sq += d * d;
+        ref_sq += r * r;
+    }
+    return .{
+        .max_abs = max_err,
+        .rel_l2 = if (ref_sq > 0.0) @sqrt(diff_sq / ref_sq) else @sqrt(diff_sq),
+        .ref_max_abs = ref_max,
+    };
+}
+
+fn idF64(v: f64) f64 {
+    return v;
+}
+
+fn f32ToF64(v: f32) f64 {
+    return @floatCast(v);
+}
+
+pub fn compareF32(got: []const f32, ref: []const f32) ErrorStats {
+    return compareWithConv(f32, f32, got, ref, f32ToF64, f32ToF64);
+}
+
+pub fn compareF16(got: []const u16, ref: []const u16) ErrorStats {
+    return compareWithConv(u16, u16, got, ref, f16BitsToF64, f16BitsToF64);
+}
+
+pub fn compareBf16(got: []const u16, ref: []const u16) ErrorStats {
+    return compareWithConv(u16, u16, got, ref, bf16BitsToF64, bf16BitsToF64);
+}
+
+pub fn compareF16VsF64(got: []const u16, ref: []const f64) ErrorStats {
+    return compareWithConv(u16, f64, got, ref, f16BitsToF64, idF64);
+}
+
+pub fn compareF32VsF64(got: []const f32, ref: []const f64) ErrorStats {
+    return compareWithConv(f32, f64, got, ref, f32ToF64, idF64);
+}
+
+test "common error stats, splitmix64, and argmaxF32" {
+    const a = [_]f32{ 1.0, 2.0, -3.5 };
+    const b = [_]f32{ 1.0, 2.5, -3.5 };
+    const st = compareF32(&a, &b);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), st.max_abs, 1e-12);
+    try std.testing.expectEqual(@as(u32, 1), argmaxF32(&b));
+    const h = f64ToF16Bits(1.5);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.5), f16BitsToF64(h), 1e-6);
+    try std.testing.expect(splitmix64(0) != splitmix64(1));
+}

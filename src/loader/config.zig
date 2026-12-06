@@ -1,4 +1,5 @@
 const std = @import("std");
+const os = @import("util").os;
 
 pub const ModelConfig = struct {
     layers: u32,
@@ -51,9 +52,7 @@ pub fn readEntireFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const fd = std.c.open(z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
     if (fd < 0) return error.FileOpenFailed;
     defer _ = std.c.close(fd);
-    var st: std.c.Stat = undefined;
-    if (std.c.fstat(fd, &st) != 0) return error.FileReadFailed;
-    if (st.size < 0) return error.FileReadFailed;
+    const st = os.fstat(fd) catch return error.FileReadFailed;
     const n: usize = @intCast(st.size);
     const buf = try allocator.alloc(u8, n);
     errdefer allocator.free(buf);

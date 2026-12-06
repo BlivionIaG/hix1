@@ -1,0 +1,690 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const build_options = @import("build_options");
+const hal = @import("device.zig");
+
+const hipError_t = c_int;
+const hipSuccess: hipError_t = 0;
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+const HipModule = ?*anyopaque;
+const HipFunction = ?*anyopaque;
+const HipStream = ?*anyopaque;
+const HipEvent = ?*anyopaque;
+
+const FnHipInit = *const fn (flags: c_uint) callconv(.c) hipError_t;
+const FnHipSetDevice = *const fn (deviceId: c_int) callconv(.c) hipError_t;
+const FnHipGetDeviceCount = *const fn (count: *c_int) callconv(.c) hipError_t;
+const FnHipMalloc = *const fn (ptr: *?*anyopaque, size: usize) callconv(.c) hipError_t;
+const FnHipFree = *const fn (ptr: ?*anyopaque) callconv(.c) hipError_t;
+const FnHipMemGetInfo = *const fn (free: *usize, total: *usize) callconv(.c) hipError_t;
+const FnHipHostMalloc = *const fn (ptr: *?*anyopaque, size: usize, flags: c_uint) callconv(.c) hipError_t;
+const FnHipHostFree = *const fn (ptr: ?*anyopaque) callconv(.c) hipError_t;
+const FnHipHostGetDevicePointer = *const fn (dptr: *?*anyopaque, host: ?*anyopaque, flags: c_uint) callconv(.c) hipError_t;
+const FnHipMemcpyHtoD = *const fn (dst: ?*anyopaque, src: *const anyopaque, sizeBytes: usize, kind: c_int) callconv(.c) hipError_t;
+const FnHipMemcpyDtoH = *const fn (dst: *anyopaque, src: ?*const anyopaque, sizeBytes: usize, kind: c_int) callconv(.c) hipError_t;
+const FnHipModuleLoadData = *const fn (mod: *HipModule, image: *const anyopaque) callconv(.c) hipError_t;
+const FnHipModuleUnload = *const fn (mod: HipModule) callconv(.c) hipError_t;
+const FnHipModuleGetFunction = *const fn (func: *HipFunction, mod: HipModule, kname: [*:0]const u8) callconv(.c) hipError_t;
+const FnHipModuleLaunchKernel = *const fn (
+    f: HipFunction,
+    gridDimX: c_uint,
+    gridDimY: c_uint,
+    gridDimZ: c_uint,
+    blockDimX: c_uint,
+    blockDimY: c_uint,
+    blockDimZ: c_uint,
+    sharedMemBytes: c_uint,
+    stream: HipStream,
+    kernelParams: ?[*]?*anyopaque,
+    extra: ?[*]?*anyopaque,
+) callconv(.c) hipError_t;
+const FnHipStreamCreateWithFlags = *const fn (stream: *HipStream, flags: c_uint) callconv(.c) hipError_t;
+const FnHipStreamDestroy = *const fn (stream: HipStream) callconv(.c) hipError_t;
+const FnHipStreamSynchronize = *const fn (stream: HipStream) callconv(.c) hipError_t;
+const FnHipEventCreate = *const fn (event: *HipEvent) callconv(.c) hipError_t;
+const FnHipEventCreateWithFlags = *const fn (event: *HipEvent, flags: c_uint) callconv(.c) hipError_t;
+const FnHipEventDestroy = *const fn (event: HipEvent) callconv(.c) hipError_t;
+const FnHipEventRecord = *const fn (event: HipEvent, stream: HipStream) callconv(.c) hipError_t;
+const FnHipEventSynchronize = *const fn (event: HipEvent) callconv(.c) hipError_t;
+const FnHipMemcpyAsync = *const fn (dst: ?*anyopaque, src: ?*const anyopaque, sizeBytes: usize, kind: c_int, stream: HipStream) callconv(.c) hipError_t;
+const FnHipEventQuery = *const fn (event: HipEvent) callconv(.c) hipError_t;
+const FnHipStreamWaitEvent = *const fn (stream: HipStream, event: HipEvent, flags: c_uint) callconv(.c) hipError_t;
+const FnHipDeviceEnablePeerAccess = *const fn (peerDevice: c_int, flags: c_uint) callconv(.c) hipError_t;
+const FnHipDeviceGetAttribute = *const fn (pi: *c_int, attr: c_int, deviceId: c_int) callconv(.c) hipError_t;
+
+const hipDeviceAttributeMaxThreadsPerMultiProcessor: c_int = 57;
+const hipDeviceAttributeMultiprocessorCount: c_int = 63;
+
+pub fn simdsFromHipAttrs(mp_count: c_int, max_threads_per_mp: c_int) u32 {
+    if (mp_count <= 0) return 224;
+    // gfx900 exposes 56 CUs (each CU has 4 SIMD16s) or 2048/2560 max threads; RDNA uses 2/4.
+    const simds_per_mp: u32 = if (max_threads_per_mp >= 2048) 4 else 2;
+    return @as(u32, @intCast(mp_count)) * simds_per_mp;
+}
+
+const hipMemcpyHostToDevice: c_int = 1;
+const hipMemcpyDeviceToHost: c_int = 2;
+const hipMemcpyDefault: c_int = 4;
+const hipHostMallocMapped: c_uint = 0x2;
+const hipEventDisableTiming: c_uint = 0x2;
+
+const HIP_LAUNCH_PARAM_BUFFER_POINTER: ?*anyopaque = @ptrFromInt(1);
+const HIP_LAUNCH_PARAM_BUFFER_SIZE: ?*anyopaque = @ptrFromInt(2);
+const HIP_LAUNCH_PARAM_END: ?*anyopaque = @ptrFromInt(3);
+
+const HipApi = struct {
+    lib: std.DynLib,
+    hipInit: FnHipInit,
+    hipSetDevice: FnHipSetDevice,
+    hipGetDeviceCount: FnHipGetDeviceCount,
+    hipMalloc: FnHipMalloc,
+    hipFree: FnHipFree,
+    hipMemGetInfo: ?FnHipMemGetInfo,
+    hipHostMalloc: FnHipHostMalloc,
+    hipHostFree: FnHipHostFree,
+    hipHostGetDevicePointer: ?FnHipHostGetDevicePointer,
+    hipMemcpy: FnHipMemcpyHtoD,
+    hipMemcpyDtoH: FnHipMemcpyDtoH,
+    hipModuleLoadData: FnHipModuleLoadData,
+    hipModuleUnload: FnHipModuleUnload,
+    hipModuleGetFunction: FnHipModuleGetFunction,
+    hipModuleLaunchKernel: FnHipModuleLaunchKernel,
+    hipStreamCreateWithFlags: FnHipStreamCreateWithFlags,
+    hipStreamDestroy: FnHipStreamDestroy,
+    hipStreamSynchronize: FnHipStreamSynchronize,
+    hipEventCreate: FnHipEventCreate,
+    hipEventCreateWithFlags: ?FnHipEventCreateWithFlags,
+    hipEventDestroy: FnHipEventDestroy,
+    hipEventRecord: FnHipEventRecord,
+    hipEventSynchronize: FnHipEventSynchronize,
+    hipMemcpyAsync: ?FnHipMemcpyAsync,
+    hipEventQuery: ?FnHipEventQuery,
+    hipStreamWaitEvent: ?FnHipStreamWaitEvent,
+    hipDeviceEnablePeerAccess: FnHipDeviceEnablePeerAccess,
+    hipDeviceGetAttribute: ?FnHipDeviceGetAttribute,
+};
+
+fn loadSym(comptime T: type, lib: *std.DynLib, name: [:0]const u8) hal.Error!T {
+    return lib.lookup(T, name) orelse return error.DynLibFailed;
+}
+
+fn openHipDynLib(allocator: std.mem.Allocator) hal.Error!std.DynLib {
+    const candidates: []const []const u8 = if (builtin.os.tag == .macos) &.{
+        "libamdhip64.dylib",
+        build_options.hipmac_lib_dir ++ "/libamdhip64.dylib",
+    } else &.{
+        "libamdhip64.so",
+        "/opt/rocm/lib/libamdhip64.so",
+        "/opt/rocm/lib64/libamdhip64.so",
+    };
+    for (candidates) |p| {
+        if (std.DynLib.open(p)) |lib| return lib else |_| {}
+    }
+    if (builtin.os.tag == .macos) {
+        if (std.c.getenv("HIPMAC_ROOT")) |root_c| {
+            const root = std.mem.span(root_c);
+            const full = std.fmt.allocPrint(allocator, "{s}/zig-out/lib/libamdhip64.dylib", .{root}) catch return error.DynLibFailed;
+            defer allocator.free(full);
+            if (std.DynLib.open(full)) |lib| return lib else |_| {}
+        }
+    } else {
+        if (std.c.getenv("ROCM_PATH")) |rocm_c| {
+            const rocm = std.mem.span(rocm_c);
+            const full = std.fmt.allocPrint(allocator, "{s}/lib/libamdhip64.so", .{rocm}) catch return error.DynLibFailed;
+            defer allocator.free(full);
+            if (std.DynLib.open(full)) |lib| return lib else |_| {}
+        }
+    }
+    return error.DynLibFailed;
+}
+
+pub const HipBackend = struct {
+    allocator: std.mem.Allocator,
+    api: HipApi,
+    devs: [8]c_int = @splat(0),
+    simd_counts: [8]u32 = @splat(224),
+    sync_streams: [8]HipStream = @splat(null),
+    num_devs: u32 = 0,
+    cur_dev: ?c_int = null,
+    modules: std.ArrayList(HipModule) = .empty,
+    functions: std.ArrayList(HipFunction) = .empty,
+    streams: std.ArrayList(HipStream) = .empty,
+
+    pub fn create(allocator: std.mem.Allocator) hal.Error!*HipBackend {
+        if (comptime builtin.abi == .musl) return error.DynLibFailed;
+        if (builtin.os.tag == .macos) {
+            _ = setenv("HIPMAC_BATCH", "64", 0);
+            _ = setenv("HIPMAC_IB", "1", 0);
+            _ = setenv("HIPMAC_IB_ELIDE", "1", 0);
+        }
+        var lib = try openHipDynLib(allocator);
+        errdefer lib.close();
+
+        const api = HipApi{
+            .lib = lib,
+            .hipInit = try loadSym(FnHipInit, &lib, "hipInit"),
+            .hipSetDevice = try loadSym(FnHipSetDevice, &lib, "hipSetDevice"),
+            .hipGetDeviceCount = try loadSym(FnHipGetDeviceCount, &lib, "hipGetDeviceCount"),
+            .hipMalloc = try loadSym(FnHipMalloc, &lib, "hipMalloc"),
+            .hipFree = try loadSym(FnHipFree, &lib, "hipFree"),
+            .hipMemGetInfo = lib.lookup(FnHipMemGetInfo, "hipMemGetInfo"),
+            .hipHostMalloc = try loadSym(FnHipHostMalloc, &lib, "hipHostMalloc"),
+            .hipHostFree = try loadSym(FnHipHostFree, &lib, "hipHostFree"),
+            .hipHostGetDevicePointer = lib.lookup(FnHipHostGetDevicePointer, "hipHostGetDevicePointer"),
+            .hipMemcpy = try loadSym(FnHipMemcpyHtoD, &lib, "hipMemcpy"),
+            .hipMemcpyDtoH = try loadSym(FnHipMemcpyDtoH, &lib, "hipMemcpy"),
+            .hipModuleLoadData = try loadSym(FnHipModuleLoadData, &lib, "hipModuleLoadData"),
+            .hipModuleUnload = try loadSym(FnHipModuleUnload, &lib, "hipModuleUnload"),
+            .hipModuleGetFunction = try loadSym(FnHipModuleGetFunction, &lib, "hipModuleGetFunction"),
+            .hipModuleLaunchKernel = try loadSym(FnHipModuleLaunchKernel, &lib, "hipModuleLaunchKernel"),
+            .hipStreamCreateWithFlags = try loadSym(FnHipStreamCreateWithFlags, &lib, "hipStreamCreateWithFlags"),
+            .hipStreamDestroy = try loadSym(FnHipStreamDestroy, &lib, "hipStreamDestroy"),
+            .hipStreamSynchronize = try loadSym(FnHipStreamSynchronize, &lib, "hipStreamSynchronize"),
+            .hipEventCreate = try loadSym(FnHipEventCreate, &lib, "hipEventCreate"),
+            .hipEventCreateWithFlags = lib.lookup(FnHipEventCreateWithFlags, "hipEventCreateWithFlags"),
+            .hipEventDestroy = try loadSym(FnHipEventDestroy, &lib, "hipEventDestroy"),
+            .hipEventRecord = try loadSym(FnHipEventRecord, &lib, "hipEventRecord"),
+            .hipEventSynchronize = try loadSym(FnHipEventSynchronize, &lib, "hipEventSynchronize"),
+            .hipMemcpyAsync = lib.lookup(FnHipMemcpyAsync, "hipMemcpyAsync"),
+            .hipEventQuery = lib.lookup(FnHipEventQuery, "hipEventQuery"),
+            .hipStreamWaitEvent = lib.lookup(FnHipStreamWaitEvent, "hipStreamWaitEvent"),
+            .hipDeviceEnablePeerAccess = try loadSym(FnHipDeviceEnablePeerAccess, &lib, "hipDeviceEnablePeerAccess"),
+            .hipDeviceGetAttribute = lib.lookup(FnHipDeviceGetAttribute, "hipDeviceGetAttribute"),
+        };
+
+        const self = allocator.create(HipBackend) catch return error.OutOfMemory;
+        self.* = .{
+            .allocator = allocator,
+            .api = api,
+        };
+        return self;
+    }
+
+    pub fn asDevice(self: *HipBackend) hal.DeviceHAL {
+        return .{ .ctx = self, .vtable = &VTABLE };
+    }
+
+    const VTABLE = hal.DeviceHAL.VTable{
+        .initDevices = initDevices,
+        .deinit = deinit,
+        .allocMem = allocMem,
+        .importDmabuf = importDmabuf,
+        .freeMem = freeMem,
+        .enablePeerAccess = enablePeerAccess,
+        .loadHsaco = loadHsaco,
+        .getKernel = getKernel,
+        .createQueue = createQueue,
+        .createCopyQueue = createCopyQueue,
+        .destroyQueue = destroyQueue,
+        .submitKernel = submitKernel,
+        .submitKernelEx = submitKernelEx,
+        .flushQueue = flushQueue,
+        .submitBarrier = submitBarrier,
+        .waitSignal = waitSignal,
+        .pollSignal = pollSignal,
+        .submitCopyAsync = submitCopyAsync,
+        .copyH2D = copyH2D,
+        .copyD2H = copyD2H,
+        .allocSignal = allocSignal,
+        .freeSignal = freeSignal,
+        .simdCount = simdCount,
+    };
+
+    fn simdCount(ctx: *anyopaque, dev: u32) u32 {
+        const self = fromCtx(ctx);
+        if (dev >= self.num_devs) return 0;
+        return self.simd_counts[dev];
+    }
+
+    fn fromCtx(ctx: *anyopaque) *HipBackend {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    inline fn ensureDevice(self: *HipBackend, dev_idx: u32) hal.Error!void {
+        const d = self.devs[dev_idx];
+        if (self.cur_dev == d) return;
+        if (self.api.hipSetDevice(d) != hipSuccess) return error.HipError;
+        self.cur_dev = d;
+    }
+
+    fn initDevices(ctx: *anyopaque, gpu_indices: []const u32) hal.Error!hal.TopologyInfo {
+        const self = fromCtx(ctx);
+        if (gpu_indices.len == 0 or gpu_indices.len > 8) return error.InvalidGpu;
+        if (self.api.hipInit(0) != hipSuccess) return error.HipError;
+        var count: c_int = 0;
+        if (self.api.hipGetDeviceCount(&count) != hipSuccess or count <= 0) return error.InvalidGpu;
+
+        const gfx_target = hal.parseGfxTarget(build_options.gpu_arch);
+        var info = hal.TopologyInfo{
+            .backend = .hip_thin,
+            .num_gpus = @intCast(gpu_indices.len),
+            .gpus = undefined,
+        };
+        for (gpu_indices, 0..) |idx, i| {
+            if (idx >= @as(u32, @intCast(count))) return error.InvalidGpu;
+            self.devs[i] = @intCast(idx);
+            if (self.api.hipSetDevice(@intCast(idx)) != hipSuccess) return error.HipError;
+
+            var sync_st: HipStream = null;
+            if (self.api.hipStreamCreateWithFlags(&sync_st, 1) == hipSuccess) {
+                self.sync_streams[i] = sync_st;
+            }
+
+            var vram_total: usize = 0;
+            if (self.api.hipMemGetInfo) |getInfo| {
+                var vram_free: usize = 0;
+                _ = getInfo(&vram_free, &vram_total);
+            }
+
+            var mp_count: c_int = 0;
+            const simd: u32 = if (self.api.hipDeviceGetAttribute) |getAttr| blk_cu: {
+                if (getAttr(&mp_count, hipDeviceAttributeMultiprocessorCount, @intCast(idx)) == hipSuccess and mp_count > 0) {
+                    if (gfx_target < 100000) break :blk_cu @as(u32, @intCast(mp_count)) * 4;
+                    var max_threads: c_int = 2048;
+                    if (getAttr(&max_threads, hipDeviceAttributeMaxThreadsPerMultiProcessor, @intCast(idx)) != hipSuccess or max_threads <= 0) {
+                        max_threads = 2048;
+                    }
+                    break :blk_cu simdsFromHipAttrs(mp_count, max_threads);
+                }
+                break :blk_cu 224;
+            } else 224;
+            self.simd_counts[i] = simd;
+            info.gpus[i] = .{
+                .dev_idx = @intCast(i),
+                .gpu_id = idx,
+                .drm_render_minor = 0,
+                .simd_count = simd,
+                .gfx_target = gfx_target,
+                .location_id = 0,
+                .vram_bytes = vram_total,
+            };
+        }
+        self.num_devs = @intCast(gpu_indices.len);
+        return info;
+    }
+
+    fn deinit(ctx: *anyopaque) void {
+        const self = fromCtx(ctx);
+        for (self.streams.items) |s| {
+            if (s != null) _ = self.api.hipStreamDestroy(s);
+        }
+        for (0..self.num_devs) |i| {
+            if (self.sync_streams[i]) |s| _ = self.api.hipStreamDestroy(s);
+        }
+        self.streams.deinit(self.allocator);
+        self.functions.deinit(self.allocator);
+        for (self.modules.items) |m| {
+            _ = self.api.hipModuleUnload(m);
+        }
+        self.modules.deinit(self.allocator);
+        self.api.lib.close();
+        self.allocator.destroy(self);
+    }
+
+    fn allocMem(ctx: *anyopaque, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
+        const self = fromCtx(ctx);
+        if (dev >= self.num_devs) return error.InvalidGpu;
+        try self.ensureDevice(dev);
+        const sz = @max(bytes, 64);
+        var ptr: ?*anyopaque = null;
+        if (kind == .host_pinned) {
+            const rc = self.api.hipHostMalloc(&ptr, sz, hipHostMallocMapped);
+            if (rc != hipSuccess or ptr == null) {
+                std.debug.print("[hip_backend] hipHostMalloc({d} MiB) failed rc={d}\n", .{ sz / (1024 * 1024), rc });
+                return error.OutOfMemory;
+            }
+            var dev_ptr: ?*anyopaque = ptr;
+            if (self.api.hipHostGetDevicePointer) |getDevPtr| {
+                var dp: ?*anyopaque = null;
+                if (getDevPtr(&dp, ptr, 0) == hipSuccess and dp != null) {
+                    dev_ptr = dp;
+                }
+            }
+            return .{
+                .va = @intFromPtr(dev_ptr),
+                .size = sz,
+                .handle = @intFromPtr(ptr),
+                .host_ptr = @ptrCast(ptr),
+                .kind = kind,
+                .dev_idx = dev,
+            };
+        } else {
+            const rc = self.api.hipMalloc(&ptr, sz);
+            if (rc != hipSuccess or ptr == null) {
+                std.debug.print("[hip_backend] hipMalloc({d} MiB) failed rc={d}\n", .{ sz / (1024 * 1024), rc });
+                return error.OutOfMemory;
+            }
+            const va = @intFromPtr(ptr);
+            return .{
+                .va = va,
+                .size = sz,
+                .handle = va,
+                .host_ptr = null,
+                .kind = kind,
+                .dev_idx = dev,
+            };
+        }
+    }
+
+    fn importDmabuf(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+        return error.Unsupported;
+    }
+
+    fn freeMem(ctx: *anyopaque, buf: hal.GpuBuf) void {
+        const self = fromCtx(ctx);
+        if (buf.kind == .host_pinned) {
+            const hptr: ?*anyopaque = if (buf.handle != 0) @ptrFromInt(buf.handle) else @ptrFromInt(buf.va);
+            _ = self.api.hipHostFree(hptr);
+        } else {
+            _ = self.api.hipFree(@ptrFromInt(buf.va));
+        }
+    }
+
+    fn enablePeerAccess(ctx: *anyopaque, src_dev: u32, dst_dev: u32, buf: hal.GpuBuf) hal.Error!u64 {
+        const self = fromCtx(ctx);
+        if (src_dev >= self.num_devs or dst_dev >= self.num_devs) return error.InvalidGpu;
+        if (src_dev != dst_dev) {
+            if (self.api.hipSetDevice(self.devs[dst_dev]) != hipSuccess) return error.HipError;
+            _ = self.api.hipDeviceEnablePeerAccess(self.devs[src_dev], 0);
+        }
+        return buf.va;
+    }
+
+    fn loadHsaco(ctx: *anyopaque, dev: u32, elf_bytes: []const u8) hal.Error!hal.ModuleHandle {
+        const self = fromCtx(ctx);
+        if (dev >= self.num_devs) return error.InvalidGpu;
+        if (self.api.hipSetDevice(self.devs[dev]) != hipSuccess) return error.HipError;
+        var mod: HipModule = null;
+        if (self.api.hipModuleLoadData(&mod, elf_bytes.ptr) != hipSuccess) return error.InvalidElf;
+        const idx = self.modules.items.len;
+        self.modules.append(self.allocator, mod) catch return error.OutOfMemory;
+        return .{ .dev_idx = dev, .idx = idx };
+    }
+
+    fn getKernel(ctx: *anyopaque, mod: hal.ModuleHandle, symbol: [:0]const u8) hal.Error!hal.KernelDesc {
+        const self = fromCtx(ctx);
+        if (mod.idx >= self.modules.items.len) return error.KernelNotFound;
+        if (self.api.hipSetDevice(self.devs[mod.dev_idx]) != hipSuccess) return error.HipError;
+        var func: HipFunction = null;
+        if (self.api.hipModuleGetFunction(&func, self.modules.items[mod.idx], symbol.ptr) != hipSuccess) {
+            return error.KernelNotFound;
+        }
+        const fidx = self.functions.items.len;
+        self.functions.append(self.allocator, func) catch return error.OutOfMemory;
+        return .{
+            .module_idx = mod.idx,
+            .symbol_ptr = fidx,
+            .kernarg_size = 0,
+            .group_segment_size = 0,
+            .private_segment_size = 0,
+            .hidden_offset = null,
+        };
+    }
+
+    fn createQueue(ctx: *anyopaque, dev: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+        const self = fromCtx(ctx);
+        if (dev >= self.num_devs) return error.InvalidGpu;
+        if (self.api.hipSetDevice(self.devs[dev]) != hipSuccess) return error.HipError;
+        var st: HipStream = null;
+        if (self.api.hipStreamCreateWithFlags(&st, 1) != hipSuccess) return error.HipError;
+        const idx = self.streams.items.len;
+        self.streams.append(self.allocator, st) catch return error.OutOfMemory;
+        return .{ .dev_idx = dev, .idx = idx };
+    }
+
+    fn createCopyQueue(ctx: *anyopaque, dev: u32) hal.Error!hal.QueueHandle {
+        return createQueue(ctx, dev, .normal);
+    }
+
+    fn destroyQueue(ctx: *anyopaque, q: hal.QueueHandle) void {
+        const self = fromCtx(ctx);
+        if (q.idx < self.streams.items.len) {
+            if (self.streams.items[q.idx]) |st| {
+                _ = self.api.hipStreamDestroy(st);
+                self.streams.items[q.idx] = null;
+            }
+        }
+    }
+
+    fn submitKernel(
+        ctx: *anyopaque,
+        q: hal.QueueHandle,
+        k: hal.KernelDesc,
+        grid: [3]u32,
+        block: [3]u32,
+        lds_bytes: u32,
+        kernarg_bytes: []const u8,
+        signal: ?*hal.Signal,
+    ) hal.Error!void {
+        const self = fromCtx(ctx);
+        if (q.idx >= self.streams.items.len or k.symbol_ptr >= self.functions.items.len) return error.HipError;
+        try self.ensureDevice(q.dev_idx);
+
+        var ka_size: usize = kernarg_bytes.len;
+        var extra = [_]?*anyopaque{
+            HIP_LAUNCH_PARAM_BUFFER_POINTER,
+            @constCast(@ptrCast(kernarg_bytes.ptr)),
+            HIP_LAUNCH_PARAM_BUFFER_SIZE,
+            @ptrCast(&ka_size),
+            HIP_LAUNCH_PARAM_END,
+        };
+        const st = self.streams.items[q.idx];
+        const func = self.functions.items[k.symbol_ptr];
+        const rc = self.api.hipModuleLaunchKernel(
+            func,
+            grid[0],
+            grid[1],
+            grid[2],
+            block[0],
+            block[1],
+            block[2],
+            lds_bytes,
+            st,
+            null,
+            &extra,
+        );
+        if (rc != hipSuccess) {
+            std.debug.print("[hip_backend] hipModuleLaunchKernel failed rc={d} grid=({d},{d},{d}) block=({d},{d},{d})\n", .{ rc, grid[0], grid[1], grid[2], block[0], block[1], block[2] });
+            return error.HipError;
+        }
+        if (signal) |sig| {
+            if (sig.hip_event) |ev| {
+                if (self.api.hipEventRecord(ev, st) != hipSuccess) return error.HipError;
+            }
+        }
+    }
+
+    fn submitKernelEx(
+        ctx: *anyopaque,
+        q: hal.QueueHandle,
+        k: hal.KernelDesc,
+        grid: [3]u32,
+        block: [3]u32,
+        lds_bytes: u32,
+        kernarg_bytes: []const u8,
+        signal: ?*hal.Signal,
+        _: hal.DispatchOpts,
+    ) hal.Error!void {
+        return submitKernel(ctx, q, k, grid, block, lds_bytes, kernarg_bytes, signal);
+    }
+
+    fn flushQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+
+    fn submitBarrier(ctx: *anyopaque, q: hal.QueueHandle, deps: []const hal.Signal, signal: ?*hal.Signal) hal.Error!void {
+        const self = fromCtx(ctx);
+        if (q.idx >= self.streams.items.len) return error.HipError;
+        const st = self.streams.items[q.idx];
+        if (deps.len > 0) {
+            if (self.api.hipStreamWaitEvent) |wait_ev| {
+                for (deps) |dep| {
+                    if (dep.hip_event) |ev| {
+                        const rc = wait_ev(st, ev, 0);
+                        if (rc != hipSuccess) {
+                            std.debug.print("[hip_backend] hipStreamWaitEvent failed rc={d}\n", .{rc});
+                            return error.HipError;
+                        }
+                    }
+                }
+            } else {
+                for (deps) |dep| {
+                    if (dep.hip_event) |ev| {
+                        const rc = self.api.hipEventSynchronize(ev);
+                        if (rc != hipSuccess) {
+                            std.debug.print("[hip_backend] hipEventSynchronize(dep) failed rc={d}\n", .{rc});
+                            return error.HipError;
+                        }
+                    }
+                }
+            }
+        }
+        if (signal) |sig| {
+            if (sig.hip_event) |ev| {
+                try self.ensureDevice(q.dev_idx);
+                const rc = self.api.hipEventRecord(ev, st);
+                if (rc != hipSuccess) {
+                    std.debug.print("[hip_backend] hipEventRecord(barrier) failed rc={d}\n", .{rc});
+                    return error.HipError;
+                }
+            }
+        }
+    }
+
+    fn waitSignal(ctx: *anyopaque, q: hal.QueueHandle, sig: *hal.Signal, _: u64) hal.Error!void {
+        const self = fromCtx(ctx);
+        if (q.idx >= self.streams.items.len) return error.HipError;
+        if (sig.hip_event) |ev| {
+            const rc = self.api.hipEventSynchronize(ev);
+            if (rc != hipSuccess) {
+                std.debug.print("[hip_backend] hipEventSynchronize(wait) failed rc={d}\n", .{rc});
+                return error.HipError;
+            }
+        } else {
+            const rc = self.api.hipStreamSynchronize(self.streams.items[q.idx]);
+            if (rc != hipSuccess) {
+                std.debug.print("[hip_backend] hipStreamSynchronize(wait) failed rc={d}\n", .{rc});
+                return error.HipError;
+            }
+        }
+    }
+
+    fn pollSignal(ctx: *anyopaque, sig: *const hal.Signal) bool {
+        const self = fromCtx(ctx);
+        if (sig.hip_event) |ev| {
+            if (self.api.hipEventQuery) |eq| return eq(ev) == hipSuccess;
+        }
+        return true;
+    }
+
+    fn submitCopyAsync(
+        ctx: *anyopaque,
+        q: hal.QueueHandle,
+        dst_va: u64,
+        src_va: u64,
+        nbytes: usize,
+        signal: ?*hal.Signal,
+    ) hal.Error!void {
+        const self = fromCtx(ctx);
+        if (q.idx >= self.streams.items.len) return error.HipError;
+        try self.ensureDevice(q.dev_idx);
+        const st = self.streams.items[q.idx];
+        if (nbytes > 0) {
+            const dst: ?*anyopaque = @ptrFromInt(dst_va);
+            const src: ?*const anyopaque = @ptrFromInt(src_va);
+            if (self.api.hipMemcpyAsync) |mc_async| {
+                const rc = mc_async(dst, src, nbytes, hipMemcpyDefault, st);
+                if (rc != hipSuccess) {
+                    std.debug.print("[hip_backend] hipMemcpyAsync failed rc={d} dst=0x{x} src=0x{x} n={d}\n", .{ rc, dst_va, src_va, nbytes });
+                    return error.HipError;
+                }
+            } else {
+                const rc = self.api.hipMemcpy(dst, src.?, nbytes, hipMemcpyDefault);
+                if (rc != hipSuccess) {
+                    std.debug.print("[hip_backend] hipMemcpy failed rc={d}\n", .{rc});
+                    return error.HipError;
+                }
+            }
+        }
+        if (signal) |sig| {
+            if (sig.hip_event) |ev| {
+                const rc = self.api.hipEventRecord(ev, st);
+                if (rc != hipSuccess) {
+                    std.debug.print("[hip_backend] hipEventRecord(copy) failed rc={d}\n", .{rc});
+                    return error.HipError;
+                }
+            }
+        }
+    }
+
+    fn copyH2D(ctx: *anyopaque, buf: hal.GpuBuf, offset: usize, src: []const u8) hal.Error!void {
+        const self = fromCtx(ctx);
+        if (offset + src.len > buf.size) return error.OutOfMemory;
+        if (src.len == 0) return;
+        if (buf.host_ptr) |hp| {
+            @memcpy(hp[offset .. offset + src.len], src);
+            return;
+        }
+        try self.ensureDevice(buf.dev_idx);
+        const dst: ?*anyopaque = @ptrFromInt(buf.va + offset);
+        if (self.sync_streams[buf.dev_idx]) |st| {
+            if (self.api.hipMemcpyAsync) |mc_async| {
+                if (mc_async(dst, src.ptr, src.len, hipMemcpyHostToDevice, st) != hipSuccess) return error.HipError;
+                if (self.api.hipStreamSynchronize(st) != hipSuccess) return error.HipError;
+                return;
+            }
+        }
+        if (self.api.hipMemcpy(dst, src.ptr, src.len, hipMemcpyHostToDevice) != hipSuccess) {
+            return error.HipError;
+        }
+    }
+
+    fn copyD2H(ctx: *anyopaque, dst: []u8, buf: hal.GpuBuf, offset: usize) hal.Error!void {
+        const self = fromCtx(ctx);
+        if (offset + dst.len > buf.size) return error.OutOfMemory;
+        if (dst.len == 0) return;
+        if (buf.host_ptr) |hp| {
+            @memcpy(dst, hp[offset .. offset + dst.len]);
+            return;
+        }
+        try self.ensureDevice(buf.dev_idx);
+        const src: ?*const anyopaque = @ptrFromInt(buf.va + offset);
+        if (self.sync_streams[buf.dev_idx]) |st| {
+            if (self.api.hipMemcpyAsync) |mc_async| {
+                if (mc_async(dst.ptr, src, dst.len, hipMemcpyDeviceToHost, st) != hipSuccess) return error.HipError;
+                if (self.api.hipStreamSynchronize(st) != hipSuccess) return error.HipError;
+                return;
+            }
+        }
+        if (self.api.hipMemcpyDtoH(dst.ptr, @constCast(src), dst.len, hipMemcpyDeviceToHost) != hipSuccess) {
+            return error.HipError;
+        }
+    }
+
+    fn allocSignal(ctx: *anyopaque, dev: u32) hal.Error!hal.Signal {
+        const self = fromCtx(ctx);
+        if (dev >= self.num_devs) return error.InvalidGpu;
+        if (self.api.hipSetDevice(self.devs[dev]) != hipSuccess) return error.HipError;
+        var ev: HipEvent = null;
+        if (self.api.hipEventCreateWithFlags) |create_flags| {
+            if (create_flags(&ev, hipEventDisableTiming) != hipSuccess) return error.HipError;
+        } else {
+            if (self.api.hipEventCreate(&ev) != hipSuccess) return error.HipError;
+        }
+        return .{ .handle_va = 0, .host_ptr = null, .hip_event = ev };
+    }
+
+    fn freeSignal(ctx: *anyopaque, _: u32, sig: hal.Signal) void {
+        const self = fromCtx(ctx);
+        if (sig.hip_event) |ev| {
+            _ = self.api.hipEventDestroy(ev);
+        }
+    }
+};
+
+test "simdsFromHipAttrs handles WGP and CU modes" {
+    try std.testing.expectEqual(@as(u32, 224), simdsFromHipAttrs(56, 2560));
+    try std.testing.expectEqual(@as(u32, 144), simdsFromHipAttrs(36, 2048));
+    try std.testing.expectEqual(@as(u32, 144), simdsFromHipAttrs(72, 1024));
+    try std.testing.expectEqual(@as(u32, 224), simdsFromHipAttrs(0, 2048));
+}

@@ -59,6 +59,7 @@ def main() -> int:
     ap.add_argument("--mcpu", default="gfx900")
     ap.add_argument("--max-vgprs", type=int, default=64)
     ap.add_argument("--require-kernel", action="append", default=[])
+    ap.add_argument("--forbid-insn", action="append", default=[])
     args = ap.parse_args()
 
     hsaco = Path(args.hsaco)
@@ -89,9 +90,9 @@ def main() -> int:
     disasm = run_tool([args.llvm_objdump, "-d", f"--mcpu={args.mcpu}", str(hsaco)])
     if f'"{ "amdgpu-amd-amdhsa-unknown-" + args.mcpu }"' not in disasm and args.mcpu not in disasm:
         raise SystemExit(f"{hsaco}: disassembly missing target {args.mcpu}")
-    for op in FORBIDDEN_RDNA_OPS:
+    for op in list(FORBIDDEN_RDNA_OPS) + list(args.forbid_insn):
         if op in disasm:
-            raise SystemExit(f"{hsaco}: forbidden RDNA instruction {op!r} found in {args.mcpu} code object")
+            raise SystemExit(f"{hsaco}: forbidden instruction {op!r} found in {args.mcpu} code object")
 
     summary = ", ".join(f"{k}(v={v['vgpr_count']},s={v['sgpr_count']})" for k, v in sorted(kernels.items()))
     print(f"ISA audit PASS [{args.mcpu} wave64 0B-scratch]: {summary}")

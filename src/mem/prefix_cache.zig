@@ -1,4 +1,5 @@
 const std = @import("std");
+const os = @import("util").os;
 const cfg_mod = @import("../loader/config.zig");
 const kv_mod = @import("kv_cache.zig");
 const model_mod = @import("../model/vektor1.zig");
@@ -18,11 +19,10 @@ pub fn statFile(allocator: std.mem.Allocator, path: []const u8) !ModelStamp {
     const fd = std.c.open(z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
     if (fd < 0) return error.FileOpenFailed;
     defer _ = std.c.close(fd);
-    var st: std.c.Stat = undefined;
-    if (std.c.fstat(fd, &st) != 0) return error.FileStatFailed;
+    const st = try os.fstat(fd);
     return .{
-        .size = @intCast(st.size),
-        .mtime = @intCast(st.mtime().sec),
+        .size = st.size,
+        .mtime = st.mtime_sec,
     };
 }
 

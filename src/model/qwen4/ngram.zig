@@ -1,0 +1,763 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const util = @import("util");
+
+pub const PleStorageMode = enum {
+    auto,
+    ram,
+    disk,
+};
+
+pub fn parsePleStorageMode(s: []const u8) !PleStorageMode {
+    if (std.ascii.eqlIgnoreCase(s, "auto")) return .auto;
+    if (std.ascii.eqlIgnoreCase(s, "ram")) return .ram;
+    if (std.ascii.eqlIgnoreCase(s, "disk")) return .disk;
+    return error.InvalidArgs;
+}
+
+pub fn readHostMemAvailableBytes() ?u64 {
+    return util.os.availableRamBytes();
+}
+
+pub fn resolvePleStorageMode(requested: PleStorageMode, total_ple_bytes: u64) PleStorageMode {
+    return resolvePleStorageModeWithReserved(requested, total_ple_bytes, 0);
+}
+
+pub fn resolvePleStorageModeWithReserved(
+    requested: PleStorageMode,
+    total_ple_bytes: u64,
+    reserved_ram_bytes: u64,
+) PleStorageMode {
+    switch (requested) {
+        .ram => return .ram,
+        .disk => return .disk,
+        .auto => {
+            if (total_ple_bytes <= 64 * 1024 * 1024) return .ram;
+            if (readHostMemAvailableBytes()) |avail| {
+                const headroom: u64 = if (reserved_ram_bytes > 0) 8 * 1024 * 1024 * 1024 else 4 * 1024 * 1024 * 1024;
+                const free_after_reserved = avail -| reserved_ram_bytes;
+                if (free_after_reserved >= total_ple_bytes +| headroom) return .ram;
+            }
+            return .disk;
+        },
+    }
+}
+
+pub const SPLITMIX_GAMMA: u64 = util.common.SPLITMIX_GAMMA;
+pub const PLE_LAYER_PRIME: u64 = 10007;
+
+pub const splitmix64 = util.common.splitmix64;
+
+pub fn isPrimeU64(n: u64) bool {
+    if (n < 2) return false;
+    if (n == 2 or n == 3) return true;
+    if ((n & 1) == 0 or (n % 3) == 0) return false;
+    var d: u64 = 5;
+    while (d <= n / d) : (d += 6) {
+        if ((n % d) == 0 or (n % (d + 2)) == 0) return false;
+    }
+    return true;
+}
+
+pub fn computeLayerMultipliers(
+    allocator: std.mem.Allocator,
+    ngram_size: u32,
+    vocab_size: u32,
+    seed: u64,
+    ple_dense_layer_id: u32,
+) ![]i64 {
+    const out = try allocator.alloc(i64, ngram_size);
+    const max_mult: u64 = (@as(u64, std.math.maxInt(i64))) / @max(@as(u64, 1), @as(u64, vocab_size));
+    const half_bound: u64 = @max(@as(u64, 1), max_mult / 2);
+    const base_seed: u64 = seed +% PLE_LAYER_PRIME *% @as(u64, ple_dense_layer_id);
+    for (0..ngram_size) |i| {
+        const s = splitmix64(base_seed +% SPLITMIX_GAMMA *% @as(u64, i + 1));
+        out[i] = @intCast(2 * (s % half_bound) + 1);
+    }
+    return out;
+}
+
+pub fn computeNgramVocabSizes(
+    allocator: std.mem.Allocator,
+    total_heads: usize,
+    base_vocab_size: u64,
+    ple_dense_layer_id: u32,
+) ![]i64 {
+    const start_rank = @as(usize, ple_dense_layer_id) * total_heads;
+    const out = try allocator.alloc(i64, total_heads);
+    var cand: u64 = if (base_vocab_size < 2) 2 else base_vocab_size;
+    var rank: usize = 0;
+    var filled: usize = 0;
+    while (filled < total_heads) : (cand += 1) {
+        if (isPrimeU64(cand)) {
+            if (rank >= start_rank) {
+                out[filled] = @intCast(cand);
+                filled += 1;
+            }
+            rank += 1;
+        }
+    }
+    return out;
+}
+
+pub fn computeNgramOffsets(allocator: std.mem.Allocator, sizes: []const i64) !struct {
+    offsets: []i64,
+    total_vocab: u64,
+} {
+    const offsets = try allocator.alloc(i64, sizes.len);
+    var acc: i64 = 0;
+    for (sizes, 0..) |sz, i| {
+        offsets[i] = acc;
+        acc += sz;
+    }
+    return .{
+        .offsets = offsets,
+        .total_vocab = @intCast(acc),
+    };
+}
+
+/// Computes `total_heads = (ngram_size - 1) * heads_per_ngram` row IDs per token
+/// for `history[start_pos .. start_pos + count]` into `out_row_ids` (`[count * total_heads]`),
+/// matching Qwen4Exp exact hash & EOS rules across chunk boundaries.
+pub fn computeNgramRowIdsFromHistory(
+    history: []const u32,
+    start_pos: usize,
+    count: usize,
+    eos_token_id: u32,
+    ngram_size: u32,
+    heads_per_ngram: u32,
+    multipliers: []const i64,
+    head_vocab_sizes: []const i64,
+    head_offsets: []const i64,
+    out_row_ids: []u64,
+) !void {
+    if (ngram_size < 2 or heads_per_ngram == 0) return error.UnsupportedDimensions;
+    if (start_pos > history.len or count > history.len - start_pos) return error.OutOfBounds;
+    const total_heads: usize = @as(usize, ngram_size - 1) * @as(usize, heads_per_ngram);
+    if (multipliers.len != ngram_size or head_vocab_sizes.len != total_heads or head_offsets.len != total_heads) {
+        return error.LengthMismatch;
+    }
+    if (out_row_ids.len != count * total_heads) return error.LengthMismatch;
+
+    var ctx_toks: [16]i64 = undefined;
+    if (ngram_size > ctx_toks.len) return error.UnsupportedDimensions;
+
+    for (0..count) |rel_t| {
+        const abs_t = start_pos + rel_t;
+        ctx_toks[0] = @intCast(history[abs_t]);
+        var crossed = false;
+        var shift: usize = 1;
+        while (shift < ngram_size) : (shift += 1) {
+            if (crossed or abs_t < shift) {
+                ctx_toks[shift] = @intCast(eos_token_id);
+                if (abs_t < shift) crossed = true;
+            } else {
+                const prev_tok = history[abs_t - shift];
+                if (prev_tok == eos_token_id) crossed = true;
+                ctx_toks[shift] = @intCast(prev_tok);
+            }
+        }
+
+        const base = rel_t * total_heads;
+        for (0..total_heads) |g| {
+            const order: usize = (g / @as(usize, heads_per_ngram)) + 2;
+            var mixed: i64 = ctx_toks[0] *% multipliers[0];
+            var k: usize = 1;
+            while (k < order) : (k += 1) {
+                mixed ^= ctx_toks[k] *% multipliers[k];
+            }
+            const sz = head_vocab_sizes[g];
+            var rem = @rem(mixed, sz);
+            if (rem < 0) rem += sz;
+            out_row_ids[base + g] = @intCast(rem + head_offsets[g]);
+        }
+    }
+}
+
+/// Computes `total_heads = (ngram_size - 1) * heads_per_ngram` row IDs per token
+/// into `out_row_ids` (`[tokens.len * total_heads]`), matching Qwen4Exp exact hash & EOS rules.
+pub fn computeTokenNgramRowIds(
+    tokens: []const u32,
+    eos_token_id: u32,
+    ngram_size: u32,
+    heads_per_ngram: u32,
+    multipliers: []const i64,
+    head_vocab_sizes: []const i64,
+    head_offsets: []const i64,
+    out_row_ids: []u64,
+) !void {
+    return computeNgramRowIdsFromHistory(
+        tokens,
+        0,
+        tokens.len,
+        eos_token_id,
+        ngram_size,
+        heads_per_ngram,
+        multipliers,
+        head_vocab_sizes,
+        head_offsets,
+        out_row_ids,
+    );
+}
+
+pub fn shardIndexAndLocalRow(row_id: u64, shard_rows: u64) struct { shard_idx: usize, local_row: usize } {
+    return .{
+        .shard_idx = @intCast(row_id / shard_rows),
+        .local_row = @intCast(row_id % shard_rows),
+    };
+}
+
+pub const NgramTableSpec = struct {
+    total_vocab: u64,
+    padded_vocab: u64,
+    shard_rows: u64,
+    split_parts: u32,
+    head_dim: u32,
+};
+
+pub fn computeTableSpec(
+    head_vocab_sizes: []const i64,
+    split_parts: u32,
+    divisible_by: u32,
+    head_dim: u32,
+) NgramTableSpec {
+    var total_vocab: u64 = 0;
+    for (head_vocab_sizes) |s| total_vocab += @intCast(s);
+    const div: u64 = @max(@as(u64, 1), @as(u64, divisible_by));
+    const padded_vocab = ((total_vocab + div - 1) / div) * div;
+    const parts: u64 = @max(@as(u64, 1), @as(u64, split_parts));
+    const shard_rows = (padded_vocab + parts - 1) / parts;
+    return .{
+        .total_vocab = total_vocab,
+        .padded_vocab = padded_vocab,
+        .shard_rows = shard_rows,
+        .split_parts = split_parts,
+        .head_dim = head_dim,
+    };
+}
+
+pub const ShardInt8View = struct {
+    rows: usize,
+    row_i8: []const i8,
+    row_scale_f16: []const u16,
+};
+
+pub const ShardDiskDesc = struct {
+    rows: usize,
+    i8_file_off: u64,
+    scale_file_off: u64,
+};
+
+const preadExact = util.common.preadExactFd;
+
+pub const DiskPleReader = struct {
+    /// 2 SQEs per row (int8 row + f16 scale) fill the 256-entry ring exactly.
+    pub const BATCH_CAP: usize = 128;
+
+    allocator: std.mem.Allocator,
+    fd: util.os.fd_t,
+    ring: if (builtin.os.tag == .linux) ?std.os.linux.IoUring else void,
+    mmap_slice: ?[]align(util.os.page_size_min) const u8 = null,
+    head_dim: usize,
+    i8_buf: []u8,
+    sc_buf: []u8,
+
+    pub fn init(allocator: std.mem.Allocator, fd: util.os.fd_t, head_dim: usize) !DiskPleReader {
+        if (head_dim == 0) return error.UnsupportedDimensions;
+        const i8_buf = try allocator.alloc(u8, BATCH_CAP * head_dim);
+        errdefer allocator.free(i8_buf);
+        const sc_buf = try allocator.alloc(u8, BATCH_CAP * 2);
+        errdefer allocator.free(sc_buf);
+        const ring = if (comptime builtin.os.tag == .linux) (std.os.linux.IoUring.init(256, 0) catch null) else {};
+        const mmap_slice: ?[]align(util.os.page_size_min) const u8 = blk_mm: {
+            const st = util.os.fstat(fd) catch break :blk_mm null;
+            if (st.size == 0) break :blk_mm null;
+            const msize = std.math.cast(usize, st.size) orelse break :blk_mm null;
+            const mapped = util.os.mmapReadOnly(fd, msize) catch break :blk_mm null;
+            std.posix.madvise(@constCast(mapped.ptr), mapped.len, std.posix.MADV.RANDOM) catch {};
+            break :blk_mm mapped;
+        };
+        return .{
+            .allocator = allocator,
+            .fd = fd,
+            .ring = ring,
+            .mmap_slice = mmap_slice,
+            .head_dim = head_dim,
+            .i8_buf = i8_buf,
+            .sc_buf = sc_buf,
+        };
+    }
+
+    pub fn deinit(self: *DiskPleReader) void {
+        if (self.mmap_slice) |m| util.os.munmap(m);
+        if (comptime builtin.os.tag == .linux) { if (self.ring) |*r| r.deinit(); }
+        self.allocator.free(self.i8_buf);
+        self.allocator.free(self.sc_buf);
+    }
+
+    /// One PLE layer's lookup: `row_ids` rows of `spec.head_dim` int8 from `shards`, dequantized into `out_f16`.
+    pub const GatherJob = struct {
+        row_ids: []const u64,
+        shards: []const ShardDiskDesc,
+        spec: NgramTableSpec,
+        out_f16: []u16,
+    };
+
+    pub fn gatherToF16(
+        self: *DiskPleReader,
+        row_ids: []const u64,
+        shards: []const ShardDiskDesc,
+        spec: NgramTableSpec,
+        out_f16: []u16,
+    ) !void {
+        const jobs = [_]GatherJob{.{ .row_ids = row_ids, .shards = shards, .spec = spec, .out_f16 = out_f16 }};
+        return self.gatherManyToF16(&jobs);
+    }
+
+    fn gatherJobRangeFromMmap(mapped: []const u8, job: GatherJob, start_row: usize, end_row: usize) !void {
+        const hd: usize = @intCast(job.spec.head_dim);
+        const mptr: [*]const u8 = mapped.ptr;
+        for (start_row..end_row) |r| {
+            const loc = shardIndexAndLocalRow(job.row_ids[r], job.spec.shard_rows);
+            if (loc.shard_idx >= job.shards.len) return error.InvalidShardIndex;
+            const sh = job.shards[loc.shard_idx];
+            if (loc.local_row >= sh.rows) return error.InvalidRowIndex;
+            const i8_off: usize = @intCast(sh.i8_file_off + @as(u64, loc.local_row) * @as(u64, hd));
+            const sc_off: usize = @intCast(sh.scale_file_off + @as(u64, loc.local_row) * 2);
+            const sc_bits = std.mem.readInt(u16, mptr[sc_off..][0..2], .little);
+            const sc: f32 = @floatCast(@as(f16, @bitCast(sc_bits)));
+            const src_row: [*]const i8 = @ptrCast(mptr + i8_off);
+            const dst_row = job.out_f16[r * hd ..][0..hd];
+            for (0..hd) |k| {
+                dst_row[k] = @bitCast(@as(f16, @floatCast(@as(f32, @floatFromInt(src_row[k])) * sc)));
+            }
+        }
+    }
+
+    fn gatherManyFromMmap(mapped: []const u8, jobs: []const GatherJob, total_rows: usize) !void {
+        if (total_rows < 256) {
+            for (jobs) |j| {
+                if (j.row_ids.len > 0) try gatherJobRangeFromMmap(mapped, j, 0, j.row_ids.len);
+            }
+            return;
+        }
+
+        const MAX_WORKERS: usize = 8;
+        if (jobs.len >= 4) {
+            const JobWorker = struct {
+                mapped: []const u8,
+                jobs: []const GatherJob,
+                worker_idx: usize,
+                num_workers: usize,
+                err: ?anyerror = null,
+
+                fn run(w: *@This()) void {
+                    var ji: usize = w.worker_idx;
+                    while (ji < w.jobs.len) : (ji += w.num_workers) {
+                        const j = w.jobs[ji];
+                        if (j.row_ids.len == 0) continue;
+                        gatherJobRangeFromMmap(w.mapped, j, 0, j.row_ids.len) catch |e| {
+                            w.err = e;
+                            return;
+                        };
+                    }
+                }
+            };
+
+            const n_workers = @min(MAX_WORKERS, jobs.len);
+            var ctxs: [MAX_WORKERS]JobWorker = undefined;
+            var threads: [MAX_WORKERS - 1]?std.Thread = @splat(null);
+            for (0..n_workers) |wi| {
+                ctxs[wi] = .{
+                    .mapped = mapped,
+                    .jobs = jobs,
+                    .worker_idx = wi,
+                    .num_workers = n_workers,
+                };
+            }
+            var spawned: usize = 0;
+            for (1..n_workers) |wi| {
+                threads[wi - 1] = std.Thread.spawn(.{}, JobWorker.run, .{&ctxs[wi]}) catch null;
+                if (threads[wi - 1] != null) spawned += 1 else break;
+            }
+            if (spawned == n_workers - 1) {
+                ctxs[0].run();
+                for (0..spawned) |ti| threads[ti].?.join();
+                for (0..n_workers) |wi| {
+                    if (ctxs[wi].err) |e| return e;
+                }
+                return;
+            }
+            for (0..spawned) |ti| threads[ti].?.join();
+        } else {
+            const RowWorker = struct {
+                mapped: []const u8,
+                jobs: []const GatherJob,
+                worker_idx: usize,
+                num_workers: usize,
+                err: ?anyerror = null,
+
+                fn run(w: *@This()) void {
+                    for (w.jobs) |j| {
+                        const n = j.row_ids.len;
+                        if (n == 0) continue;
+                        const s = (n * w.worker_idx) / w.num_workers;
+                        const e = (n * (w.worker_idx + 1)) / w.num_workers;
+                        if (s < e) {
+                            gatherJobRangeFromMmap(w.mapped, j, s, e) catch |er| {
+                                w.err = er;
+                                return;
+                            };
+                        }
+                    }
+                }
+            };
+
+            const n_workers: usize = 4;
+            var ctxs: [4]RowWorker = undefined;
+            var threads: [3]?std.Thread = @splat(null);
+            for (0..n_workers) |wi| {
+                ctxs[wi] = .{
+                    .mapped = mapped,
+                    .jobs = jobs,
+                    .worker_idx = wi,
+                    .num_workers = n_workers,
+                };
+            }
+            var spawned: usize = 0;
+            for (1..n_workers) |wi| {
+                threads[wi - 1] = std.Thread.spawn(.{}, RowWorker.run, .{&ctxs[wi]}) catch null;
+                if (threads[wi - 1] != null) spawned += 1 else break;
+            }
+            if (spawned == n_workers - 1) {
+                ctxs[0].run();
+                for (0..spawned) |ti| threads[ti].?.join();
+                for (0..n_workers) |wi| {
+                    if (ctxs[wi].err) |e| return e;
+                }
+                return;
+            }
+            for (0..spawned) |ti| threads[ti].?.join();
+        }
+
+        // Single-threaded fallback if Thread.spawn failed
+        for (jobs) |j| {
+            if (j.row_ids.len > 0) try gatherJobRangeFromMmap(mapped, j, 0, j.row_ids.len);
+        }
+    }
+
+    /// Gathers several PLE layers in one pass: uses read-only mmap + parallel workers for
+    /// large prefill chunks when mapped in bounds, otherwise falls back to io_uring / pread.
+    pub fn gatherManyToF16(self: *DiskPleReader, jobs: []const GatherJob) !void {
+        var total_rows: usize = 0;
+        for (jobs) |j| {
+            const hd: usize = @intCast(j.spec.head_dim);
+            if (hd == 0 or hd > self.head_dim) return error.UnsupportedDimensions;
+            if (j.out_f16.len != j.row_ids.len * hd) return error.LengthMismatch;
+            total_rows += j.row_ids.len;
+        }
+        if (total_rows == 0) return;
+
+        if (self.mmap_slice) |mapped| {
+            const in_bounds = blk_b: {
+                for (jobs) |j| {
+                    const hd: u64 = j.spec.head_dim;
+                    for (j.shards) |sh| {
+                        const i8_end = std.math.add(u64, sh.i8_file_off, @as(u64, sh.rows) * hd) catch break :blk_b false;
+                        const sc_end = std.math.add(u64, sh.scale_file_off, @as(u64, sh.rows) * 2) catch break :blk_b false;
+                        if (i8_end > mapped.len or sc_end > mapped.len) break :blk_b false;
+                    }
+                }
+                break :blk_b true;
+            };
+            if (in_bounds) {
+                return gatherManyFromMmap(mapped, jobs, total_rows);
+            }
+        }
+        const slot_stride: usize = self.head_dim;
+
+        var i8_offs: [BATCH_CAP]u64 = undefined;
+        var sc_offs: [BATCH_CAP]u64 = undefined;
+        var b_job: [BATCH_CAP]u32 = undefined;
+        var b_row: [BATCH_CAP]usize = undefined;
+
+        var ji: usize = 0;
+        var ri: usize = 0;
+        while (true) {
+            var batch: usize = 0;
+            while (batch < BATCH_CAP and ji < jobs.len) {
+                const j = jobs[ji];
+                if (ri >= j.row_ids.len) {
+                    ji += 1;
+                    ri = 0;
+                    continue;
+                }
+                const hd: usize = @intCast(j.spec.head_dim);
+                const loc = shardIndexAndLocalRow(j.row_ids[ri], j.spec.shard_rows);
+                if (loc.shard_idx >= j.shards.len) return error.InvalidShardIndex;
+                const sh = j.shards[loc.shard_idx];
+                if (loc.local_row >= sh.rows) return error.InvalidRowIndex;
+                i8_offs[batch] = sh.i8_file_off + @as(u64, loc.local_row) * @as(u64, hd);
+                sc_offs[batch] = sh.scale_file_off + @as(u64, loc.local_row) * 2;
+                b_job[batch] = @intCast(ji);
+                b_row[batch] = ri;
+                batch += 1;
+                ri += 1;
+            }
+            if (batch == 0) return;
+
+            const use_ring = if (comptime builtin.os.tag == .linux) blk_r: {
+                const linux = std.os.linux;
+                if (self.ring) |*ring| {
+                    for (0..batch) |bi| {
+                        const hd: usize = @intCast(jobs[b_job[bi]].spec.head_dim);
+                        _ = try ring.read(@intCast(bi * 2), self.fd, .{ .buffer = self.i8_buf[bi * slot_stride ..][0..hd] }, i8_offs[bi]);
+                        _ = try ring.read(@intCast(bi * 2 + 1), self.fd, .{ .buffer = self.sc_buf[bi * 2 ..][0..2] }, sc_offs[bi]);
+                    }
+                    const total_ops: usize = batch * 2;
+                    _ = try ring.submit_and_wait(@intCast(total_ops));
+                    var done_ops: usize = 0;
+                    var cqes: [2 * BATCH_CAP]linux.io_uring_cqe = undefined;
+                    while (done_ops < total_ops) {
+                        const got = try ring.copy_cqes(&cqes, 1);
+                        for (cqes[0..got]) |cqe| {
+                            const tag: usize = @intCast(cqe.user_data);
+                            const bi = tag >> 1;
+                            const is_sc = (tag & 1) != 0;
+                            const hd: usize = @intCast(jobs[b_job[bi]].spec.head_dim);
+                            const dst = if (is_sc) self.sc_buf[bi * 2 ..][0..2] else self.i8_buf[bi * slot_stride ..][0..hd];
+                            const foff = if (is_sc) sc_offs[bi] else i8_offs[bi];
+                            if (cqe.res < 0) {
+                                const err_no = -cqe.res;
+                                if (err_no == @intFromEnum(linux.E.INTR)) {
+                                    try preadExact(self.fd, dst, foff);
+                                } else {
+                                    return error.ReadFailed;
+                                }
+                            } else {
+                                const got_bytes: usize = @intCast(cqe.res);
+                                if (got_bytes < dst.len) {
+                                    try preadExact(self.fd, dst[got_bytes..], foff + got_bytes);
+                                }
+                            }
+                            done_ops += 1;
+                        }
+                    }
+                    break :blk_r true;
+                }
+                break :blk_r false;
+            } else false;
+            if (!use_ring) {
+                for (0..batch) |bi| {
+                    const hd: usize = @intCast(jobs[b_job[bi]].spec.head_dim);
+                    try preadExact(self.fd, self.i8_buf[bi * slot_stride ..][0..hd], i8_offs[bi]);
+                    try preadExact(self.fd, self.sc_buf[bi * 2 ..][0..2], sc_offs[bi]);
+                }
+            }
+
+            for (0..batch) |bi| {
+                const j = jobs[b_job[bi]];
+                const hd: usize = @intCast(j.spec.head_dim);
+                const sc_bits = std.mem.readInt(u16, self.sc_buf[bi * 2 ..][0..2], .little);
+                const sc: f32 = @floatCast(@as(f16, @bitCast(sc_bits)));
+                const src_row: []const i8 = @as([*]const i8, @ptrCast(self.i8_buf[bi * slot_stride ..].ptr))[0..hd];
+                const dst_row = j.out_f16[b_row[bi] * hd ..][0..hd];
+                for (src_row, dst_row) |qv, *dst| {
+                    dst.* = @bitCast(@as(f16, @floatCast(@as(f32, @floatFromInt(qv)) * sc)));
+                }
+            }
+        }
+    }
+};
+
+/// Gathers `E[t, 0..total_heads * head_dim]` in f16 from unrotated `int8row` shards.
+pub fn gatherInt8ShardsToF16(
+    row_ids: []const u64,
+    shards: []const ShardInt8View,
+    spec: NgramTableSpec,
+    out_f16: []u16,
+) !void {
+    const hd: usize = @intCast(spec.head_dim);
+    if (out_f16.len != row_ids.len * hd) return error.LengthMismatch;
+    for (row_ids, 0..) |rid, idx| {
+        const loc = shardIndexAndLocalRow(rid, spec.shard_rows);
+        if (loc.shard_idx >= shards.len) return error.InvalidShardIndex;
+        const sh = shards[loc.shard_idx];
+        if (loc.local_row >= sh.rows) return error.InvalidRowIndex;
+        const sc: f32 = @floatCast(@as(f16, @bitCast(sh.row_scale_f16[loc.local_row])));
+        const src_row = sh.row_i8[loc.local_row * hd .. (loc.local_row + 1) * hd];
+        const dst_row = out_f16[idx * hd .. (idx + 1) * hd];
+        for (src_row, dst_row) |qv, *dst| {
+            dst.* = @bitCast(@as(f16, @floatCast(@as(f32, @floatFromInt(qv)) * sc)));
+        }
+    }
+}
+
+test "splitmix64 multipliers, prime sizes, EOS masking, and int8row gather" {
+    const mults = try computeLayerMultipliers(std.testing.allocator, 3, 248_320, 1234, 0);
+    defer std.testing.allocator.free(mults);
+    try std.testing.expectEqual(@as(usize, 3), mults.len);
+    for (mults) |m| try std.testing.expect((m & 1) == 1);
+
+    const sizes = try computeNgramVocabSizes(std.testing.allocator, 16, 10_000_000, 0);
+    defer std.testing.allocator.free(sizes);
+    // First prime >= 10_000_000 is 10_000_019.
+    try std.testing.expectEqual(@as(i64, 10_000_019), sizes[0]);
+    try std.testing.expectEqual(@as(i64, 10_000_079), sizes[1]);
+
+    const off_res = try computeNgramOffsets(std.testing.allocator, sizes);
+    defer std.testing.allocator.free(off_res.offsets);
+
+    // Check EOS predecessor masking: in [100, eos, 200], t=2 sees tok_1 = eos AND tok_2 = eos
+    // identically to [999, eos, 200] at t=2!
+    const eos: u32 = 248_044;
+    const seq_a = [_]u32{ 100, eos, 200 };
+    const seq_b = [_]u32{ 999, eos, 200 };
+    var ids_a: [3 * 16]u64 = undefined;
+    var ids_b: [3 * 16]u64 = undefined;
+    try computeTokenNgramRowIds(&seq_a, eos, 3, 8, mults, sizes, off_res.offsets, &ids_a);
+    try computeTokenNgramRowIds(&seq_b, eos, 3, 8, mults, sizes, off_res.offsets, &ids_b);
+    try std.testing.expectEqualSlices(u64, ids_a[32..48], ids_b[32..48]);
+
+    // Incremental history lookup [0..2], [2..3], [3..4] must match full [0..4] across EOS.
+    const seq_full = [_]u32{ 100, eos, 200, 300 };
+    var ids_full: [4 * 16]u64 = undefined;
+    try computeTokenNgramRowIds(&seq_full, eos, 3, 8, mults, sizes, off_res.offsets, &ids_full);
+    var ids_chunked: [4 * 16]u64 = undefined;
+    try computeNgramRowIdsFromHistory(&seq_full, 0, 2, eos, 3, 8, mults, sizes, off_res.offsets, ids_chunked[0 .. 2 * 16]);
+    try computeNgramRowIdsFromHistory(&seq_full, 2, 1, eos, 3, 8, mults, sizes, off_res.offsets, ids_chunked[2 * 16 .. 3 * 16]);
+    try computeNgramRowIdsFromHistory(&seq_full, 3, 1, eos, 3, 8, mults, sizes, off_res.offsets, ids_chunked[3 * 16 .. 4 * 16]);
+    try std.testing.expectEqualSlices(u64, &ids_full, &ids_chunked);
+
+    // Check synthetic int8row shard lookup
+    const tiny_sizes = [_]i64{ 7, 11 };
+    const tiny_offs = try computeNgramOffsets(std.testing.allocator, &tiny_sizes);
+    defer std.testing.allocator.free(tiny_offs.offsets);
+    const spec = computeTableSpec(&tiny_sizes, 2, 4, 4);
+    try std.testing.expectEqual(@as(u64, 20), spec.padded_vocab);
+    try std.testing.expectEqual(@as(u64, 10), spec.shard_rows);
+
+    var s0_i8: [10 * 4]i8 = @splat(0);
+    var s0_sc: [10]u16 = @splat(@bitCast(@as(f16, 1.0)));
+    var s1_i8: [10 * 4]i8 = @splat(0);
+    var s1_sc: [10]u16 = @splat(@bitCast(@as(f16, 1.0)));
+    s0_i8[3 * 4 ..][0..4].* = .{ 2, -4, 6, -8 };
+    s0_sc[3] = @bitCast(@as(f16, 0.25));
+    s1_i8[2 * 4 ..][0..4].* = .{ 1, 2, 3, 4 };
+    s1_sc[2] = @bitCast(@as(f16, 0.5));
+
+    const views = [_]ShardInt8View{
+        .{ .rows = 10, .row_i8 = &s0_i8, .row_scale_f16 = &s0_sc },
+        .{ .rows = 10, .row_i8 = &s1_i8, .row_scale_f16 = &s1_sc },
+    };
+    const q_rids = [_]u64{ 3, 12 };
+    var gathered: [2 * 4]u16 = undefined;
+    try gatherInt8ShardsToF16(&q_rids, &views, spec, &gathered);
+    try std.testing.expectEqual(@as(f16, 0.5), @as(f16, @bitCast(gathered[0])));
+    try std.testing.expectEqual(@as(f16, -2.0), @as(f16, @bitCast(gathered[3])));
+    try std.testing.expectEqual(@as(f16, 0.5), @as(f16, @bitCast(gathered[4])));
+    try std.testing.expectEqual(@as(f16, 2.0), @as(f16, @bitCast(gathered[7])));
+
+    // Verify PleStorageMode parsing & auto resolution
+    try std.testing.expectEqual(PleStorageMode.auto, try parsePleStorageMode("auto"));
+    try std.testing.expectEqual(PleStorageMode.ram, try parsePleStorageMode("RAM"));
+    try std.testing.expectEqual(PleStorageMode.disk, try parsePleStorageMode("disk"));
+    try std.testing.expectError(error.InvalidArgs, parsePleStorageMode("nvme"));
+    try std.testing.expectEqual(PleStorageMode.ram, resolvePleStorageMode(.ram, 100 * 1024 * 1024 * 1024));
+    try std.testing.expectEqual(PleStorageMode.disk, resolvePleStorageMode(.disk, 1024));
+    try std.testing.expectEqual(PleStorageMode.ram, resolvePleStorageMode(.auto, 16 * 1024 * 1024));
+
+    // Verify DiskPleReader (both io_uring & pread fallback) bitwise matches gatherInt8ShardsToF16
+    const tmp_path = "/tmp/hix2_ngram_disk_test.bin";
+    const tmp_path_z: [*:0]const u8 = tmp_path;
+    const w_fd = try util.os.openWriteCreateTrunc(tmp_path_z, 0o644);
+    errdefer util.os.unlink(tmp_path_z);
+    {
+        defer util.os.close(w_fd);
+        const parts = [_][]const u8{
+            std.mem.sliceAsBytes(&s0_i8),
+            std.mem.sliceAsBytes(&s0_sc),
+            std.mem.sliceAsBytes(&s1_i8),
+            std.mem.sliceAsBytes(&s1_sc),
+        };
+        for (parts) |p| try util.os.writeAllFd(w_fd, p);
+    }
+    defer util.os.unlink(tmp_path_z);
+
+    const r_fd = try util.os.openReadOnly(tmp_path_z);
+    defer util.os.close(r_fd);
+
+    const s0_i8_len: u64 = s0_i8.len;
+    const s0_sc_len: u64 = s0_sc.len * 2;
+    const s1_i8_len: u64 = s1_i8.len;
+    const disk_descs = [_]ShardDiskDesc{
+        .{ .rows = 10, .i8_file_off = 0, .scale_file_off = s0_i8_len },
+        .{ .rows = 10, .i8_file_off = s0_i8_len + s0_sc_len, .scale_file_off = s0_i8_len + s0_sc_len + s1_i8_len },
+    };
+
+    var reader = try DiskPleReader.init(std.testing.allocator, r_fd, 4);
+    defer reader.deinit();
+    var disk_gathered: [2 * 4]u16 = undefined;
+    try reader.gatherToF16(&q_rids, &disk_descs, spec, &disk_gathered);
+    try std.testing.expectEqualSlices(u16, &gathered, &disk_gathered);
+    try expectMultiLayerGatherMatchesRam(&reader, &views, &disk_descs, spec);
+
+    // Disable mmap_slice (and io_uring) to verify the pread fallback path too.
+    if (reader.mmap_slice) |m| {
+        util.os.munmap(m);
+        reader.mmap_slice = null;
+    }
+    if (comptime builtin.os.tag == .linux) {
+        if (reader.ring) |*ring| {
+            ring.deinit();
+            reader.ring = null;
+        }
+    }
+    @memset(&disk_gathered, 0);
+    try reader.gatherToF16(&q_rids, &disk_descs, spec, &disk_gathered);
+    try std.testing.expectEqualSlices(u16, &gathered, &disk_gathered);
+    try expectMultiLayerGatherMatchesRam(&reader, &views, &disk_descs, spec);
+}
+
+/// Cross-layer batched disk gather (including >= 256-row parallel mmap gather and
+/// job boundaries straddling `BATCH_CAP`) must be bitwise identical to RAM gather.
+fn expectMultiLayerGatherMatchesRam(
+    reader: *DiskPleReader,
+    views: []const ShardInt8View,
+    descs: []const ShardDiskDesc,
+    spec: NgramTableSpec,
+) !void {
+    const lens = [_]usize{ 120, 0, 75, DiskPleReader.BATCH_CAP + 3 };
+    var rids_store: [lens.len][DiskPleReader.BATCH_CAP + 3]u64 = undefined;
+    var ram_out: [lens.len][(DiskPleReader.BATCH_CAP + 3) * 4]u16 = undefined;
+    var disk_out: [lens.len][(DiskPleReader.BATCH_CAP + 3) * 4]u16 = undefined;
+    var jobs: [lens.len]DiskPleReader.GatherJob = undefined;
+    var x: u64 = 0x9e37_79b9;
+    for (lens, 0..) |n, li| {
+        for (0..n) |i| {
+            x = splitmix64(x);
+            // valid rows: 0..9 (shard 0) and 10..19 (shard 1)
+            rids_store[li][i] = x % 20;
+        }
+        try gatherInt8ShardsToF16(rids_store[li][0..n], views, spec, ram_out[li][0 .. n * 4]);
+        @memset(&disk_out[li], 0xFFFF);
+        jobs[li] = .{ .row_ids = rids_store[li][0..n], .shards = descs, .spec = spec, .out_f16 = disk_out[li][0 .. n * 4] };
+    }
+    try reader.gatherManyToF16(&jobs);
+    for (lens, 0..) |n, li| {
+        try std.testing.expectEqualSlices(u16, ram_out[li][0 .. n * 4], disk_out[li][0 .. n * 4]);
+    }
+
+    // Also test a single large job (>= 256 rows, jobs.len < 4) row-split worker path.
+    var big_rids: [272]u64 = undefined;
+    var big_ram: [272 * 4]u16 = undefined;
+    var big_disk: [272 * 4]u16 = undefined;
+    for (0..272) |i| {
+        x = splitmix64(x);
+        big_rids[i] = x % 20;
+    }
+    try gatherInt8ShardsToF16(&big_rids, views, spec, &big_ram);
+    @memset(&big_disk, 0xFFFF);
+    try reader.gatherToF16(&big_rids, descs, spec, &big_disk);
+    try std.testing.expectEqualSlices(u16, &big_ram, &big_disk);
+}

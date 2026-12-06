@@ -1,4 +1,5 @@
 const std = @import("std");
+const os = @import("util").os;
 
 pub const DType = enum {
     f16,
@@ -38,8 +39,7 @@ pub const SafetensorsFile = struct {
         if (fd < 0) return error.FileOpenFailed;
         defer _ = std.c.close(fd);
 
-        var st: std.c.Stat = undefined;
-        if (std.c.fstat(fd, &st) != 0) return error.FileStatFailed;
+        const st = try os.fstat(fd);
         const file_len: usize = @intCast(st.size);
         if (file_len < 8) return error.InvalidSafetensors;
 
