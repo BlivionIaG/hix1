@@ -21,6 +21,8 @@ fn buildGfx900Hsaco(
     const hip_cmd = b.addSystemCommand(&.{
         hipcc,
         "--genco",
+        "--no-gpu-bundle-output",
+        "-mcode-object-version=5",
         b.fmt("--offload-arch={s}", .{gpu_arch}),
         "-O3",
         "-I",
