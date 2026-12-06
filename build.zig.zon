@@ -1,0 +1,17 @@
+.{
+    .name = .hix1,
+    .version = "0.1.0",
+    .fingerprint = 0x2ee8039b7bfc871d,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        ".zig-version",
+        "abi",
+        "kernels",
+        "src",
+        "LICENSE",
+        "README.md",
+    },
+}
