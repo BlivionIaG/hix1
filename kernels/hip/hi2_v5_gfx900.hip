@@ -785,7 +785,7 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
     if (by * 4u >= g_r) return;
 
     const int tid = static_cast<int>(threadIdx.x);
-    const uint32_t wave = static_cast<uint32_t>(tid) >> 6;
+    const uint32_t wave = hix2_readfirst_u32(static_cast<uint32_t>(tid) >> 6);
     const uint32_t lane = static_cast<uint32_t>(tid) & 63u;
     const uint32_t g = by * 4u + wave;
     const bool wave_active = (g < g_r);
@@ -868,7 +868,6 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
 
         if (wave_active) {
             uint32_t w1_save = 0u, w2_save = 0u;
-            G_CPTR(uint32_t) bp = w_blk;
             #pragma unroll 1
             for (int step = 0; step < 8; ++step) {
                 uint32_t q[4];
@@ -888,9 +887,9 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
                     if ((step & 1) == 0) {
                         const uint32_t g3 = static_cast<uint32_t>(ck * 4 + (step >> 1));
                         const uint64_t goff = static_cast<uint64_t>(g3 * 3u) * 64u;
-                        const uint32_t w0 = bp[goff + 0u + lane];
-                        w1_save = bp[goff + 64u + lane];
-                        w2_save = bp[goff + 128u + lane];
+                        const uint32_t w0 = w_blk[goff + 0u + lane];
+                        w1_save = w_blk[goff + 64u + lane];
+                        w2_save = w_blk[goff + 128u + lane];
                         hix2_v5_unpack_i3_4_lo(w0, w1_save, cb3_pos, cb3_neg, q);
                     } else {
                         hix2_v5_unpack_i3_4_hi(w1_save, w2_save, cb3_pos, cb3_neg, q);
@@ -983,12 +982,12 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
     }
 }
 
-extern "C" __global__ __launch_bounds__(kV5GemmNT)
+extern "C" __global__ __launch_bounds__(kV5GemmNT, 4)
 void hix2_v5_gemm_a8(Hix2V5GemmA8Args args) {
     v5_gemm_a8_impl<false>(args);
 }
 
-extern "C" __global__ __launch_bounds__(kV5GemmNT)
+extern "C" __global__ __launch_bounds__(kV5GemmNT, 4)
 void hix2_v5_gemm_a8_splitk(Hix2V5GemmA8Args args) {
     v5_gemm_a8_impl<true>(args);
 }
