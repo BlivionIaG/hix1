@@ -1,0 +1,8 @@
+.git
+.zig-cache
+build
+dist
+*.hix2pack
+*.bin
+*.tmp
+.DS_Store

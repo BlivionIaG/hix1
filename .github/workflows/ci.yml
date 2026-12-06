@@ -1,0 +1,79 @@
+name: CI (Host Tests, gfx900 ISA Audit, Distroless Build)
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ROCM_BUILDER_IMAGE: rocm/dev-ubuntu-24.04:7.2.4
+  ZIG_VERSION: "0.17.0"
+  GPU_ARCH: gfx900
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          docker system prune -af || true
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Pull ROCm builder image
+        run: docker pull "${{ env.ROCM_BUILDER_IMAGE }}"
+
+      - name: Run host unit tests, gfx900 ISA audit, and static musl build
+        run: |
+          docker run --rm \
+            -e GPU_ARCH="${{ env.GPU_ARCH }}" \
+            -e ZIG_VERSION="${{ env.ZIG_VERSION }}" \
+            -v "$PWD:/src" -w /src \
+            "${{ env.ROCM_BUILDER_IMAGE }}" bash -c '
+              set -e
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update && apt-get install -y --no-install-recommends \
+                ca-certificates curl python3 xz-utils
+              curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
+                | tar -xJ -C /usr/local
+              ln -sf "/usr/local/zig-x86_64-linux-${ZIG_VERSION}/zig" /usr/local/bin/zig
+
+              zig build test --summary all \
+                -Dgpu-arch="${GPU_ARCH}" \
+                -Dhipcc=/opt/rocm/bin/hipcc \
+                -Dllvm-objdump=/opt/rocm/llvm/bin/llvm-objdump \
+                -Dllvm-readobj=/opt/rocm/llvm/bin/llvm-readobj
+
+              zig build isa-audit \
+                -Dgpu-arch="${GPU_ARCH}" \
+                -Dhipcc=/opt/rocm/bin/hipcc \
+                -Dllvm-objdump=/opt/rocm/llvm/bin/llvm-objdump \
+                -Dllvm-readobj=/opt/rocm/llvm/bin/llvm-readobj
+
+              zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3 \
+                -Dgpu-arch="${GPU_ARCH}" \
+                -Dhipcc=/opt/rocm/bin/hipcc \
+                -Dllvm-objdump=/opt/rocm/llvm/bin/llvm-objdump \
+                -Dllvm-readobj=/opt/rocm/llvm/bin/llvm-readobj
+
+              /opt/rocm/llvm/bin/llvm-readelf -h zig-out/bin/hix1 | grep -E "Class:|Machine:|Type:"
+              ! ldd zig-out/bin/hix1 2>&1 | grep -qE "amdhip|hsa-runtime|rocblas|rocm"
+              test "$(ls zig-out/hsaco/*.hsaco | wc -l)" -eq 9
+              ./zig-out/bin/hix1 --help | head -n 5
+            '
+
+      - name: Package and smoke-test distroless container
+        run: |
+          docker build --target prebuilt -t hix1:ci .
+          docker run --rm hix1:ci --help | head -n 5

@@ -60,6 +60,8 @@ Each `Qwen4-35B-A3B` layer alternates **3 GDN linear-attention layers** and **1 
 
 ```text
 hix1/
+├── .github/workflows/         # CI (tests + ISA audit + distroless) and v* release workflow
+├── Dockerfile                 # Multi-stage ROCm builder -> gcr.io/distroless/static-debian13
 ├── abi/                       # C/Zig shared ABI headers (hix2_abi.h, Qwen4, hi2_v5, Wave64)
 ├── docs/                      # Architecture and benchmark documentation
 ├── kernels/

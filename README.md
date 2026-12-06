@@ -42,6 +42,19 @@ First launch automatically packs `model.hix2pack` (if missing) and calibrates `<
 Optional variants:
 - **Max 8 GiB decode speed (`~30 tok/s`)**: add `--max-seq 4096` (gives the auto-sizer ~4.4 GiB for cached MoE experts).
 - **Low host RAM (`< 24 GiB`)**: add `--moe-ram-mb 8192`.
+- **Docker (Linux `/dev/kfd`, zero ROCm in container)**:
+
+```zsh
+KFD_GID=$(stat -c '%g' /dev/kfd)
+DRI_GID=$(stat -c '%g' /dev/dri/renderD128)
+docker run --rm --user "$(id -u):$(id -g)" \
+  --device=/dev/kfd --device=/dev/dri \
+  --group-add "$KFD_GID" --group-add "$DRI_GID" \
+  --ulimit memlock=-1:-1 --security-opt seccomp=unconfined \
+  -v /path/to/models:/models \
+  ghcr.io/blivioniag/hix1:latest \
+  --model /models/Qwen4-35B-A3B-HI2-4bpw --prompt "Hello" --max-new 128
+```
 
 ## Supported Modes
 
